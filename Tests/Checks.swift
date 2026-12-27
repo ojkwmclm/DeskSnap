@@ -1,0 +1,55 @@
+import Foundation
+import Carbon.HIToolbox
+final class Fake: DesktopWindows {
+    var items = [ManagedWindow]()
+    var fail = false
+    func snapshot(only pid:pid_t?) -> [ManagedWindow] { items }
+    func focusedWindow(for pid:pid_t) -> WindowKey? { nil }
+    func retainWindows(_ keys:Set<WindowKey>) {}
+    func set(_ keys:[WindowKey], minimized:Bool) -> Set<WindowKey> {
+        if fail { return [] }
+        var done = Set<WindowKey>()
+        for i in items.indices where keys.contains(items[i].key) && items[i].minimized != minimized {
+            items[i].minimized = minimized
+            done.insert(items[i].key)
+        }
+        return done
+    }
+    func restoreStack(_ keys:[WindowKey], unchanged:()->Bool) -> Set<WindowKey> {
+        set(keys,minimized:false)
+    }
+}
+final class Keys: DesktopKeyRegistry {
+    var onEvent: ((UInt32,Bool)->Bool)?
+    func install(keyCode: UInt32,modifiers: UInt32,id:UInt32) -> Bool {
+        keyCode == UInt32(kVK_ANSI_D) && modifiers == UInt32(cmdKey)
+    }
+    func remove(id:UInt32) {}
+}
+@main enum Checks {
+ static func main() {
+    let k = Keys()
+    var count = 0
+    let hot = DesktopHotKey(registry:k) { count += 1 }
+    precondition(hot.register(.commandD))
+    for flag in [true,true,false,true,false] { precondition(k.onEvent?(1,flag) == true) }
+    precondition(count == 2)
+    let os = Fake(), w = WindowSwitch(os)
+    os.items = (1...3).map { ManagedWindow(key:WindowKey(pid:Int32($0),id:UInt32($0)),minimized:$0 == 3) }
+    func toggle() -> WindowKey? { w.toggle(front:2,unchanged:{true}) }
+    for _ in 0..<100 {
+        precondition(toggle() == nil && os.items.allSatisfy(\.minimized))
+        precondition(toggle()?.pid == 2 && os.items.map(\.minimized) == [false,false,true])
+    }
+    _ = toggle()
+    os.fail = true
+    precondition(toggle() == nil)
+    os.fail = false
+    w.forget(2)
+    precondition(toggle()?.pid == 1 && os.items.map(\.minimized) == [false,true,true])
+    _ = toggle()
+    w.reset()
+    precondition(toggle() == nil && os.items.allSatisfy(\.minimized))
+    print("PASS command-D, held key, 100 cycles, focus, pre-minimized, retry, exit, Space reset")
+ }
+}
