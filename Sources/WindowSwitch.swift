@@ -1,4 +1,3 @@
-// Derived from DockMinimize 1.0.8's WindowManager snapshot logic. See ../LICENSE.
 import Foundation
 
 struct WindowKey: Hashable {

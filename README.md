@@ -4,7 +4,7 @@
 
 Press **⌘D** to minimize the visible windows on your current Mac desktop. Press **⌘D** again to bring them back. DeskSnap runs in the background without a Dock icon, menu bar item, or settings window.
 
-[Download DeskSnap for Apple silicon](https://github.com/ojkwmclm/DeskSnap/releases/latest) · [MIT license](LICENSE)
+[Download DeskSnap for Apple silicon](https://github.com/ojkwmclm/DeskSnap/releases/latest)
 
 ## Get started
 
@@ -39,7 +39,3 @@ bash build.sh
 ```
 
 The script builds **DeskSnap.app** for the current CPU architecture, signs it locally, verifies the signature, and runs simulated hotkey and window tests. No third-party packages are required. To regenerate the icon before building, run `bash Tools/borderless.sh`.
-
-## Credits
-
-DeskSnap adapts [Guichuang v1.3.4](https://github.com/tsuyo-tan/guichuang/tree/3d10d8e89201e9f17160455dad5d61ecaf20880e) by tsuyo-tan, based on [DockMinimize](https://github.com/oidd/DockMinimize) by oidd. See [NOTICE](NOTICE) and [LICENSE](LICENSE).
