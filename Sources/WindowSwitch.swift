@@ -53,31 +53,34 @@ final class RestoreLaunch {
 final class WindowSwitch {
     let os: DesktopWindows
     private var saved = [WindowKey]()
-    private var refused = Set<WindowKey>()
     private var retries = 0
     init(_ os: DesktopWindows) { self.os = os }
     func reset() {
         saved = []
-        refused = []
         retries = 0
         os.retainWindows([])
     }
     func forget(_ pid: pid_t) {
         saved.removeAll { $0.pid == pid }
-        refused = refused.filter { $0.pid != pid }
         os.retainWindows(Set(saved))
     }
     func toggle(front: pid_t?, unchanged: () -> Bool) -> WindowKey? {
         defer { os.retainWindows(Set(saved)) }
-        var visible = os.snapshot(only:nil).filter { !$0.minimized }.map(\.key)
-        if !saved.isEmpty && visible.allSatisfy(refused.contains) {
+        // The second press belongs to the previous batch, even if another
+        // window appeared or a delayed animation is still on screen.
+        if !saved.isEmpty {
             let restored = os.restoreStack(saved, unchanged:unchanged)
             let target = saved.first(where:restored.contains)
             saved.removeAll(where:restored.contains)
+            if !saved.isEmpty {
+                let alreadyVisible = Set(os.snapshot(only:nil).filter { !$0.minimized }.map(\.key))
+                saved.removeAll(where:alreadyVisible.contains)
+            }
             retries += 1
             if retries >= 3 { reset() }
             return target
         }
+        var visible = os.snapshot(only:nil).filter { !$0.minimized }.map(\.key)
         guard !visible.isEmpty else { return nil }
         if let pid = front {
             let focus = os.focusedWindow(for:pid)
@@ -88,7 +91,6 @@ final class WindowSwitch {
         }
         let changed = os.set(visible,minimized:true)
         saved = visible.filter(changed.contains)
-        refused = Set(visible).subtracting(changed)
         retries = 0
         return nil
     }

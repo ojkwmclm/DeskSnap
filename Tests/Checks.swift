@@ -50,6 +50,22 @@ final class Keys: DesktopKeyRegistry {
     _ = toggle()
     w.reset()
     precondition(toggle() == nil && os.items.allSatisfy(\.minimized))
+    os.items[0].minimized = false
+    os.items[1].minimized = false
+    _ = toggle()
+    let extra = ManagedWindow(key:WindowKey(pid:4,id:4),minimized:false)
+    os.items.append(extra)
+    guard toggle()?.pid == 2, os.items.map(\.minimized) == [false,false,true,false] else {
+        print("FAIL second press replaced the saved group when a new window appeared")
+        exit(1)
+    }
+    _ = toggle()
+    os.items[0].minimized = false
+    _ = toggle()
+    precondition(os.items.map(\.minimized) == [false,false,true,false])
+    _ = toggle()
+    precondition(os.items.allSatisfy(\.minimized))
+    print("PASS intervening window, manual partial restore and next cycle")
     print("PASS command-D, held key, 100 cycles, focus, pre-minimized, retry, exit, Space reset")
  }
 }

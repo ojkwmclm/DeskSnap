@@ -22,7 +22,7 @@ The release is signed locally with an ad hoc signature and has not been notarize
 ## Which windows come back?
 
 - Windows you minimized yourself before pressing ⌘D stay minimized.
-- If you open another window before restoring, the next press minimizes the currently visible windows and saves that new group.
+- If you open another window before restoring, the next press restores the saved group and leaves the new window alone.
 - Switching Spaces or quitting clears the saved group. You can still restore individual windows from the Dock.
 - Full-screen windows, modal dialogs, and windows that do not support minimization may stay visible.
 

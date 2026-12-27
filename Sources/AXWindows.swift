@@ -32,7 +32,12 @@ final class AXWindows: DesktopWindows {
     }
 
     private func eligible(_ pid: pid_t) -> Bool {
-        guard pid != getpid(), let app = NSRunningApplication(processIdentifier:pid),
+        #if LOCAL_WINDOWS
+        guard pid == getpid() else { return false }
+        #else
+        guard pid != getpid() else { return false }
+        #endif
+        guard let app = NSRunningApplication(processIdentifier:pid),
               !app.isTerminated, !app.isHidden, app.activationPolicy == .regular else { return false }
         let bundle = app.bundleIdentifier ?? ""
         return !Self.ignored.contains(bundle)
@@ -121,7 +126,15 @@ final class AXWindows: DesktopWindows {
         // write timeout can lose a successful change from the restore set.
         AXUIElementSetMessagingTimeout(window, 1.15)
 
-        let result = AXUIElementSetAttributeValue(window,key,minimized as CFTypeRef)
+        // In-process AppKit AX calls run synchronously on the caller's thread.
+        func write() -> AXError {
+            #if LOCAL_WINDOWS
+            return DispatchQueue.main.sync { AXUIElementSetAttributeValue(window,key,minimized as CFTypeRef) }
+            #else
+            return AXUIElementSetAttributeValue(window,key,minimized as CFTypeRef)
+            #endif
+        }
+        let result = write()
         AXUIElementSetMessagingTimeout(window, 0.25)
         if result == .success || result == .cannotComplete {
             for i in 0..<6 {
@@ -129,8 +142,10 @@ final class AXWindows: DesktopWindows {
                 guard let now = attribute(window,kAXMinimizedAttribute) as? Bool else { break }
                 if now == minimized { return true }
             }
-            if result == .success { return false }
-            if AXUIElementSetAttributeValue(window,key,minimized as CFTypeRef) == .success { return true }
+            // Keep an accepted minimize even if AX readback lagged behind the
+            // Dock animation. Restore checks the actual state before writing.
+            if result == .success { return minimized }
+            if write() == .success && minimized { return true }
             return attribute(window,kAXMinimizedAttribute) as? Bool == minimized
         }
         // Some windows only expose the actual yellow button. Never substitute Cmd-H.
