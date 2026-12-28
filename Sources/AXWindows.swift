@@ -110,7 +110,15 @@ final class AXWindows: DesktopWindows {
         for window in list {
             AXUIElementSetMessagingTimeout(window, 0.30)
             var id: CGWindowID = 0
-            guard _AXUIElementGetWindow(window, &id) == .success, id != 0 else { continue }
+            for attempt in 0...2 {
+                let result = _AXUIElementGetWindow(window,&id)
+                if result == .success && id != 0 { break }
+                trace("mapID",result.rawValue,attempt,window)
+                id = 0
+                guard allowed(), result == .cannotComplete || result == .success else { break }
+                Thread.sleep(forTimeInterval:0.05*Double(attempt+1))
+            }
+            guard id != 0 else { continue }
             if result[id] == nil { result[id] = window }
         }
         return result
@@ -173,9 +181,9 @@ final class AXWindows: DesktopWindows {
             guard self.eligible(owner) else { return [] }
             let expected = Set(order.keys.filter { $0.pid == owner }.map(\.id))
             var map = self.axWindowMap(for:owner)
-            if !expected.isEmpty && expected.isDisjoint(with:map.keys) && self.allowed() {
+            if !expected.isSubset(of:map.keys) && self.allowed() {
                 Thread.sleep(forTimeInterval:0.12)
-                map = self.axWindowMap(for:owner)
+                map.merge(self.axWindowMap(for:owner)) { existing,_ in existing }
             }
             return map.compactMap { id, element -> (ManagedWindow,AXUIElement)? in
                 let key = WindowKey(pid:owner,id:id)
@@ -251,17 +259,26 @@ final class AXWindows: DesktopWindows {
                 if attempt < 2 { continue }
                 return .failed
             }
-            guard old != minimized else { return .excluded }
+            guard old != minimized else {
+                trace("alreadyAtTarget",-1,attempt,window)
+                return .excluded
+            }
             var settable:DarwinBoolean = false
             let check = AXUIElementIsAttributeSettable(window,attr,&settable)
             if check == .success && settable.boolValue { break }
-            trace("settable",check.rawValue,attempt,window)
-            if check == .cannotComplete && attempt < 2 { continue }
+            trace("settable",check == .success ? -1:check.rawValue,attempt,window)
+            if (check == .cannotComplete || check == .success) && attempt < 2 { continue }
             return check == .success || check == .attributeUnsupported ? .excluded : .failed
         }
         if minimized { watchers[key.pid]?.track(window) }
-        guard allowed(), eligible(key.pid), watchers[key.pid]?.abandoned(window) != true,
-              ProcessInfo.processInfo.systemUptime < deadline else { return .excluded }
+        guard allowed(), eligible(key.pid), watchers[key.pid]?.abandoned(window) != true else {
+            trace("lostOwnership",-1,0,window)
+            return .excluded
+        }
+        guard ProcessInfo.processInfo.systemUptime < deadline else {
+            trace("preflightTimeout",-1,0,window)
+            return .failed
+        }
         AXUIElementSetMessagingTimeout(window,1.15)
         defer { AXUIElementSetMessagingTimeout(window,0.30) }
         #if LOCAL_WINDOWS
