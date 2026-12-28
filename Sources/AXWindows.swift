@@ -128,6 +128,21 @@ final class AXWindows: DesktopWindows {
         kAXMinimizedAttribute, "AXFullScreen", kAXModalAttribute, kAXSubroleAttribute, "AXSheets"
     ] as CFArray
 
+    private static func batchError(_ item:AnyObject)->AXError? {
+        guard CFGetTypeID(item) == AXValueGetTypeID() else { return nil }
+        let value = item as! AXValue
+        var error = AXError.failure
+        guard AXValueGetType(value) == .axError, AXValueGetValue(value,.axError,&error) else { return nil }
+        return error
+    }
+
+    // Match safeFlag's unsupported-attribute policy without re-reading
+    // all five attributes. A missing value or timeout still needs fallback.
+    private static func batchFlag(_ item:AnyObject)->Bool? {
+        if let flag = item as? Bool { return flag }
+        return batchError(item) == .attributeUnsupported ? false : nil
+    }
+
     // Read the common attributes in one round trip. Some applications only
     // implement single reads. Per-attribute AX errors are not Boolean false.
     private func state(_ window: AXUIElement, known: Bool) -> Bool? {
@@ -136,17 +151,13 @@ final class AXWindows: DesktopWindows {
         let status = AXUIElementCopyMultipleAttributeValues(window,Self.stateNames,[],&raw)
         if status == .success, let values = raw as? [AnyObject], values.count == 5,
            let minimized = values[0] as? Bool,
-           let fullscreen = values[1] as? Bool,
-           let modal = values[2] as? Bool,
+           let fullscreen = Self.batchFlag(values[1]),
+           let modal = Self.batchFlag(values[2]),
            let role = values[3] as? String {
             guard !fullscreen, !modal, supported(role,known:known,minimized:minimized) else { return nil }
             if let sheets = values[4] as? [AXUIElement] { return sheets.isEmpty ? minimized : nil }
-            if CFGetTypeID(values[4]) == AXValueGetTypeID() {
-                let value = values[4] as! AXValue
-                var error = AXError.failure
-                if AXValueGetType(value) == .axError, AXValueGetValue(value,.axError,&error),
-                   error == .attributeUnsupported || error == .noValue { return minimized }
-            }
+            if let error = Self.batchError(values[4]),
+               error == .attributeUnsupported || error == .noValue { return minimized }
         }
         if status == .invalidUIElement || status == .apiDisabled { return nil }
         let (sheetError,sheets) = read(window,"AXSheets")
@@ -209,7 +220,9 @@ final class AXWindows: DesktopWindows {
             order[WindowKey(pid:owner,id:id)] = index
         }
         let expectedByOwner = Dictionary(grouping:order.keys,by:\.pid)
-        let pids = pid.map { [$0] } ?? Array(expectedByOwner.keys)
+        let pids = pid.map { [$0] } ?? expectedByOwner.keys.sorted {
+            (expectedByOwner[$0]?.count ?? 0) > (expectedByOwner[$1]?.count ?? 0)
+        }
         let found: [(ManagedWindow,AXUIElement)] = parallel(pids) { owner in
             guard self.eligible(owner) else { return [] }
             let expected = Set((expectedByOwner[owner] ?? []).map(\.id))
@@ -328,6 +341,9 @@ final class AXWindows: DesktopWindows {
             return .notSubmitted
         }
         AXUIElementSetMessagingTimeout(window,1.15)
+        #if FIXTURE
+        let writeStart = ProcessInfo.processInfo.systemUptime
+        #endif
         #if LOCAL_WINDOWS
         let error:AXError = DispatchQueue.main.sync {
             guard self.allowed() else { return .apiDisabled }
@@ -335,6 +351,12 @@ final class AXWindows: DesktopWindows {
         }
         #else
         let error = AXUIElementSetAttributeValue(window,attr,minimized as CFTypeRef)
+        #endif
+        #if FIXTURE
+        if diagnostic {
+            let elapsed = Int((ProcessInfo.processInfo.systemUptime-writeStart)*1000)
+            print("AX_WRITE_MS",minimized ? "minimize":"restore",elapsed,error.rawValue)
+        }
         #endif
         trace("AXWrite",error.rawValue,1,window)
         guard error == .success || error == .cannotComplete else { return .failed }
