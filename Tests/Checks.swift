@@ -35,6 +35,16 @@ final class Keys: DesktopKeyRegistry {
     for flag in [true,true,false,true,false] { precondition(k.onEvent?(1,flag) == true) }
     precondition(count == 2)
     let os = Fake(), w = WindowSwitch(os)
+    // Multiple workbooks can share a process. Restore only the visible pair.
+    let excel = Fake(), batch = WindowSwitch(excel)
+    excel.items = (1...3).map { ManagedWindow(key:WindowKey(pid:42,id:UInt32($0)),minimized:$0 == 3) }
+    for _ in 0..<3 {
+        precondition(batch.toggle(front:42,unchanged:{true}) == nil)
+        precondition(excel.items.allSatisfy(\.minimized))
+        precondition(batch.toggle(front:42,unchanged:{true}) == excel.items[0].key)
+        precondition(excel.items.map(\.minimized) == [false,false,true])
+    }
+    print("PASS same-process window group and pre-minimized sibling")
     os.items = (1...3).map { ManagedWindow(key:WindowKey(pid:Int32($0),id:UInt32($0)),minimized:$0 == 3) }
     func toggle() -> WindowKey? { w.toggle(front:2,unchanged:{true}) }
     for _ in 0..<100 {

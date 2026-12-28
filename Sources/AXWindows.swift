@@ -135,7 +135,9 @@ final class AXWindows: DesktopWindows {
             #endif
         }
         let result = write()
-        AXUIElementSetMessagingTimeout(window, 0.25)
+        // Excel may stop answering AX reads during the Dock animation. Keep the
+        // longer timeout through verification so the next workbook is reachable.
+        defer { AXUIElementSetMessagingTimeout(window, 0.25) }
         if result == .success || result == .cannotComplete {
             for i in 0..<6 {
                 if i > 0 { Thread.sleep(forTimeInterval:0.055) }
