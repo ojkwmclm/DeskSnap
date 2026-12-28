@@ -37,7 +37,7 @@ for mode in 'ABCDE':
             if old:
                 src = src.replace('    static let ignored','    var scope = Set<pid_t>()\n    static let ignored').replace('guard pid != getpid()', 'guard scope.contains(pid),pid != getpid()')
             if mode in 'CE':
-                a = src.index('        let pairs:[(WindowKey,Outcome)]')
+                a = src.index('        let ownersBySize =')
                 b = src.index('        return Dictionary',a)
                 src = src[:a]+'''        let lanes = Dictionary(grouping:keys.enumerated().map { ($0.offset % WIDTH, $0.element) },by:{$0.0})
         let pairs:[(WindowKey,Outcome)] = parallel(Array(lanes.values)) { lane in
@@ -58,7 +58,12 @@ for mode in 'ABCDE':
         path = folder/(name+'.swift')
         path.write_text(src)
         files.append(path)
-    test = runner.replace('        let controller = WindowSwitch(api)','')
+    test = runner
+    if old:
+        start = test.index('            let current = api.inspect(controller.saved)')
+        end = test.index('            throw CocoaError',start)
+        test = test[:start] + '            print("FAIL state",hidden,last)\n' + test[end:]
+        test = test.replace('        let controller = WindowSwitch(api)','')
     test = test.replace('HIDE','api.set(keys,minimized:true)')
     show = {'A':'api.restoreStack(keys,unchanged:{false})','B':'api.set(Array(keys.reversed()),minimized:false)',
             'D':'api.set(Array(keys.reversed()),minimized:false).filter{$0.value == .confirmed}'}.get(mode,

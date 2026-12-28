@@ -82,6 +82,8 @@ final class WindowSwitch {
     private(set) var failures = 0
     private var awaitingHide = Set<WindowKey>()
     private var unsent = Set<WindowKey>()
+    private var preflightRetried = Set<WindowKey>()
+    var active:()->Bool = { true }
     private var expires:TimeInterval = 0
     private var now:()->TimeInterval
     var failed: (Int)->Void = { _ in }
@@ -96,6 +98,7 @@ final class WindowSwitch {
         saved.removeAll()
         uncertain.removeAll()
         unsent.removeAll()
+        preflightRetried.removeAll()
         awaitingHide.removeAll()
         os.retainWindows([])
     }
@@ -106,6 +109,7 @@ final class WindowSwitch {
     }
     private func trim() {
         unsent.formIntersection(saved)
+        preflightRetried.formIntersection(saved)
         awaitingHide.formIntersection(saved)
         uncertain.formIntersection(saved)
         if saved.isEmpty { reset() }
@@ -114,19 +118,30 @@ final class WindowSwitch {
     private func report(_ count:Int) {
         if count > 0 { failures += count; failed(count) }
     }
-    // Only send a deferred restore if no write has yet been submitted. Called on the serial worker, including before the next press.
+    // Retry preflight once even if the first inspection was inconclusive.
+    // Never retry pending writes, including those with missing replies.
+    private func recordRestore(_ keys:[WindowKey],_ outcomes:[WindowKey:Outcome]) {
+        unsent.subtract(keys)
+        awaitingHide.subtract(keys)
+        for key in keys where outcomes[key] == .notSubmitted {
+            if preflightRetried.insert(key).inserted { unsent.insert(key) }
+        }
+        saved.removeAll { outcomes[$0] == .confirmed || outcomes[$0] == .excluded }
+    }
+    // Only send a deferred restore if no write has yet been submitted.
     @discardableResult func reconcile() -> WindowKey? {
         guard phase == .restoring else { return nil }
+        guard active() else { reset(); return nil }
         let states = os.inspect(saved)
+        guard active() else { reset(); return nil }
         var target = original.flatMap { states[$0] == .visible && !unsent.contains($0) ? $0 : nil }
         if now() < expires {
             let ready = saved.reversed().filter { unsent.contains($0) && states[$0] == .minimized }
             if !ready.isEmpty {
                 let result = os.set(ready,minimized:false)
-                unsent.subtract(ready)
-                awaitingHide.subtract(ready)
+                guard active() else { reset(); return nil }
                 if let original, result[original] == .confirmed { target = original }
-                saved.removeAll { result[$0] == .confirmed || result[$0] == .excluded }
+                recordRestore(ready,result)
             }
         }
         saved.removeAll {
@@ -145,19 +160,21 @@ final class WindowSwitch {
         guard !uncertain.isEmpty else { return }
         let until = now()+3
         for pause in [0.0,0.05,0.1,0.2,0.35,0.5,0.6,0.7] {
-            if uncertain.isEmpty || now()+pause >= until { break }
+            if !active() || uncertain.isEmpty || now()+pause >= until { break }
             if pause > 0 { wait(pause) }
+            guard active() else { return }
             let result = os.inspect(Array(uncertain))
             uncertain = uncertain.filter { result[$0] != .minimized && result[$0] != .gone }
             saved.removeAll { result[$0] == .gone }
         }
     }
     func toggle(front:pid_t?, unchanged:()->Bool) -> WindowKey? {
+        guard active() else { reset(); return nil }
         if phase == .restoring {
             // A late restore has already consumed its press. If settled, this
             // press must start a new batch, even when CG lagged the AX reply.
             _ = reconcile()
-            if phase == .restoring { return nil }
+            if phase == .restoring || !active() { return nil }
         }
         if phase == .hidden {
             phase = .restoring
@@ -168,13 +185,14 @@ final class WindowSwitch {
             unsent = awaitingHide.union(saved.filter { states[$0] == .unknown || states[$0] == nil })
             let keys = saved.reversed().filter { states[$0] == .minimized }
             let focus = original
+            guard active() else { reset(); return nil }
             let results = os.set(keys,minimized:false)
             // A preflight timeout is safe to revisit once. An AX write with
             // an ambiguous reply must never enter this set.
-            unsent.formUnion(keys.filter { results[$0] == .notSubmitted })
+            guard active() else { reset(); return nil }
+            recordRestore(keys,results)
             saved.removeAll {
-                states[$0] == .gone || (states[$0] == .visible && !awaitingHide.contains($0)) ||
-                results[$0] == .confirmed || results[$0] == .excluded
+                states[$0] == .gone || (states[$0] == .visible && !awaitingHide.contains($0))
             }
             uncertain = Set(saved)
             expires = now()+4
@@ -190,13 +208,18 @@ final class WindowSwitch {
         if let original, let i = visible.firstIndex(of:original) {
             visible.insert(visible.remove(at:i),at:0)
         }
+        guard active() else { reset(); return nil }
         var results = os.set(visible,minimized:true)
         let retry = visible.filter { results[$0] == .notSubmitted }
-        if !retry.isEmpty {
+        if active() && !retry.isEmpty {
             wait(0.15)
+            guard active() else { reset(); return nil }
             let observed = os.inspect(retry)
             let stillVisible = retry.filter { observed[$0] == .visible }
-            results.merge(os.set(stillVisible,minimized:true)) { _,new in new }
+            guard active() else { reset(); return nil }
+            if !stillVisible.isEmpty {
+                results.merge(os.set(stillVisible,minimized:true)) { _,new in new }
+            }
         }
         saved = visible.filter {
             switch results[$0] {
@@ -206,6 +229,7 @@ final class WindowSwitch {
             }
         }
         confirmHides()
+        guard active() else { reset(); return nil }
         report(visible.filter{ results[$0] == .failed || results[$0] == .notSubmitted }.count)
         if let original, !saved.contains(original) { self.original = nil }
         phase = .hidden

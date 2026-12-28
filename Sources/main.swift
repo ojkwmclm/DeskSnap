@@ -187,9 +187,13 @@ final class Agent: NSObject, NSApplicationDelegate {
         print("cancelled",ticket.sequence,epochValid,trusted)
         #endif
         controller.reset()
+        focusElement = nil
+        focusOwner = nil
+        focusAllowed = false
     }
     private func run(_ t:IntentGate.Ticket) {
         windows.allowed = { [gate] in gate.valid(t) && AXIsProcessTrusted() }
+        controller.active = windows.allowed
         guard windows.allowed() else { cancelled(t); return }
         // Do not consume another inversion while a restore reply is still
         // outstanding. The worker is serial; the main event loop stays live.

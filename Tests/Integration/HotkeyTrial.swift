@@ -11,6 +11,8 @@ enum HotkeyTrial {
     }
     static func run(_ agent:Agent) throws {
         let args = CommandLine.arguments
+        let pause = URL(fileURLWithPath:args[0]).deletingLastPathComponent().appendingPathComponent("PAUSE")
+        if FileManager.default.fileExists(atPath:pause.path) { print("PAUSED before setup");return }
         let counts = [5,3]
         let loops = Int(args[1])!
         let dir = URL(fileURLWithPath:args[0]).deletingLastPathComponent()
@@ -53,6 +55,7 @@ enum HotkeyTrial {
         try stable(false)
         Thread.sleep(forTimeInterval:0.6)
         for i in 1...loops {
+            if FileManager.default.fileExists(atPath:pause.path) { print("PAUSED before cycle",i);return }
             let pid = programs[(i-1)%2].processIdentifier
             guard let front = NSRunningApplication(processIdentifier:pid) else {throw CocoaError(.fileReadUnknown)}
             DispatchQueue.main.sync { _ = front.activate(options:[]) }
@@ -66,6 +69,10 @@ enum HotkeyTrial {
             let mid = clock()
             try send(ids)
             try stable(false)
+            let settleDeadline = clock()+5
+            while !agent.testStatus().0 && clock() < settleDeadline {
+                Thread.sleep(forTimeInterval:0.08)
+            }
             Thread.sleep(forTimeInterval:0.55)
             guard agent.testStatus() == (true,0,0,0) else {print("FAIL saved after");throw CocoaError(.fileReadUnknown)}
             guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,

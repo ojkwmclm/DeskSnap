@@ -36,6 +36,8 @@ final class MixedScope:DesktopWindows {
 @main enum Mixed {
     static func main() {
         let args = CommandLine.arguments
+        let pause = URL(fileURLWithPath:args[0]).deletingLastPathComponent().appendingPathComponent("PAUSE")
+        if FileManager.default.fileExists(atPath:pause.path) { print("PAUSED before setup");return }
         guard args.count == 4, ["folder","docx"].contains(args[3]),
               let excel = NSRunningApplication.runningApplications(withBundleIdentifier:"com.microsoft.Excel").first,
               let peer = NSRunningApplication.runningApplications(withBundleIdentifier:
@@ -66,6 +68,7 @@ final class MixedScope:DesktopWindows {
         let controller = WindowSwitch(scope)
         guard scope.keys.count==8 && scope.stable(false) else {print("FAIL initial");exit(2)}
         for i in 1...3 {
+            if FileManager.default.fileExists(atPath:pause.path) { print("PAUSED before cycle",i);return }
             _ = controller.toggle(front:nil,unchanged:{false})
             let ok = Set(controller.saved)==scope.keys && controller.uncertain.isEmpty && scope.stable(true)
             if controller.phase == .hidden { _ = controller.toggle(front:nil,unchanged:{false}) }

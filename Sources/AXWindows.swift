@@ -124,16 +124,42 @@ final class AXWindows: DesktopWindows {
         return result
     }
 
+    private static let stateNames = [
+        kAXMinimizedAttribute, "AXFullScreen", kAXModalAttribute, kAXSubroleAttribute, "AXSheets"
+    ] as CFArray
+
+    // Read the common attributes in one round trip. Some applications only
+    // implement single reads. Per-attribute AX errors are not Boolean false.
     private func state(_ window: AXUIElement, known: Bool) -> Bool? {
+        guard allowed() else { return nil }
+        var raw:CFArray?
+        let status = AXUIElementCopyMultipleAttributeValues(window,Self.stateNames,[],&raw)
+        if status == .success, let values = raw as? [AnyObject], values.count == 5,
+           let minimized = values[0] as? Bool,
+           let fullscreen = values[1] as? Bool,
+           let modal = values[2] as? Bool,
+           let role = values[3] as? String {
+            guard !fullscreen, !modal, supported(role,known:known,minimized:minimized) else { return nil }
+            if let sheets = values[4] as? [AXUIElement] { return sheets.isEmpty ? minimized : nil }
+            if CFGetTypeID(values[4]) == AXValueGetTypeID() {
+                let value = values[4] as! AXValue
+                var error = AXError.failure
+                if AXValueGetType(value) == .axError, AXValueGetValue(value,.axError,&error),
+                   error == .attributeUnsupported || error == .noValue { return minimized }
+            }
+        }
+        if status == .invalidUIElement || status == .apiDisabled { return nil }
         let (sheetError,sheets) = read(window,"AXSheets")
         guard sheetError == .attributeUnsupported || sheetError == .noValue ||
                 (sheets as? [AXUIElement])?.isEmpty == true else { return nil }
         guard let minimized = attribute(window,kAXMinimizedAttribute) as? Bool,
               safeFlag(window,"AXFullScreen"),safeFlag(window,kAXModalAttribute),
               let role = attribute(window,kAXSubroleAttribute) as? String,
-              role == kAXStandardWindowSubrole || (known && minimized && role == kAXDialogSubrole)
-        else { return nil }
+              supported(role,known:known,minimized:minimized) else { return nil }
         return minimized
+    }
+    private func supported(_ role:String,known:Bool,minimized:Bool)->Bool {
+        role == kAXStandardWindowSubrole || (known && minimized && role == kAXDialogSubrole)
     }
 
     private func parallel<Input,T>(_ inputs:[Input], work:(Input)->[T])->[T] {
@@ -141,8 +167,14 @@ final class AXWindows: DesktopWindows {
         var results = [T]()
         let limit = min(inputs.count,4)
         guard limit > 0 else { return [] }
-        DispatchQueue.concurrentPerform(iterations:limit) { i in
-            for index in stride(from:i,to:inputs.count,by:limit) where self.allowed() {
+        var next = 0
+        DispatchQueue.concurrentPerform(iterations:limit) { _ in
+            while self.allowed() {
+                lock.lock()
+                let index = next
+                next += 1
+                lock.unlock()
+                guard index < inputs.count else { return }
                 let items = work(inputs[index])
                 lock.lock()
                 results.append(contentsOf:items)
@@ -176,10 +208,11 @@ final class AXWindows: DesktopWindows {
                   (row[kCGWindowAlpha as String] as? Double ?? 1) > 0 else { continue }
             order[WindowKey(pid:owner,id:id)] = index
         }
-        let pids = pid.map { [$0] } ?? Array(Set(order.keys.map(\.pid)))
+        let expectedByOwner = Dictionary(grouping:order.keys,by:\.pid)
+        let pids = pid.map { [$0] } ?? Array(expectedByOwner.keys)
         let found: [(ManagedWindow,AXUIElement)] = parallel(pids) { owner in
             guard self.eligible(owner) else { return [] }
-            let expected = Set(order.keys.filter { $0.pid == owner }.map(\.id))
+            let expected = Set((expectedByOwner[owner] ?? []).map(\.id))
             var map = self.axWindowMap(for:owner)
             if !expected.isSubset(of:map.keys) && self.allowed() {
                 Thread.sleep(forTimeInterval:0.12)
@@ -208,7 +241,11 @@ final class AXWindows: DesktopWindows {
     func inspect(_ keys:[WindowKey])->[WindowKey:Observation] {
         let groups = Dictionary(grouping:keys,by:\.pid)
         let pairs:[(WindowKey,Observation)] = parallel(Array(groups.keys)) { pid in
-            (groups[pid] ?? []).map { key in
+            // Bound a stalled process as a whole. Do not multiply the full
+            // timeout by every remaining workbook from the same app.
+            let deadline = ProcessInfo.processInfo.systemUptime + 1.15
+            return (groups[pid] ?? []).map { key in
+                guard self.allowed(), ProcessInfo.processInfo.systemUptime < deadline else { return (key,.unknown) }
                 guard let window = self.savedElements[key], self.eligible(pid) else { return (key,.gone) }
                 let (error,value) = self.read(window,kAXMinimizedAttribute,retries:1)
                 if error == .invalidUIElement { return (key,.gone) }
@@ -229,11 +266,17 @@ final class AXWindows: DesktopWindows {
             }
         }
         let deadline = ProcessInfo.processInfo.systemUptime + min(45,4+Double(keys.count)*1.5)
-        let pairs:[(WindowKey,Outcome)] = parallel(Array(groups.keys)) { pid in
+        let ownersBySize = groups.keys.sorted { (groups[$0]?.count ?? 0) > (groups[$1]?.count ?? 0) }
+        let pairs:[(WindowKey,Outcome)] = parallel(ownersBySize) { pid in
             (groups[pid] ?? []).map { key in
                 guard self.allowed(), ProcessInfo.processInfo.systemUptime < deadline,
                       let window = self.savedElements[key] else { return (key,.failed) }
+                let start = ProcessInfo.processInfo.systemUptime
                 let result = self.apply(window,key:key,minimized:minimized)
+                if self.diagnostic {
+                    let elapsed = Int((ProcessInfo.processInfo.systemUptime-start)*1000)
+                    self.logger.debug("elapsedMs=\(elapsed) result=\(result.rawValue)")
+                }
                 self.trace(minimized ? "minimize":"restore",Int32(result.rawValue),1,window)
                 return (key,result)
             }
@@ -272,7 +315,8 @@ final class AXWindows: DesktopWindows {
             trace("settable",check == .success ? -1:check.rawValue,attempt,window)
             if (check == .cannotComplete || check == .success) && attempt < 2 { continue }
             if check == .cannotComplete { return .notSubmitted }
-            return check == .success || check == .attributeUnsupported ? .excluded : .failed
+            if minimized && (check == .success || check == .attributeUnsupported) { return .excluded }
+            return .failed
         }
         if minimized { watchers[key.pid]?.track(window) }
         guard allowed(), eligible(key.pid), watchers[key.pid]?.abandoned(window) != true else {
@@ -296,7 +340,9 @@ final class AXWindows: DesktopWindows {
         guard error == .success || error == .cannotComplete else { return .failed }
         // A timed out request may already be in the application's event queue.
         // Only poll here. Never replay a write just because its reply was lost.
-        for pause in [0.0,0.05,0.10,0.20,0.35,0.35,0.35,0.35] {
+        // Keep the animation-safe timeout, but leave long-tail readback
+        // to the batch so slow windows do not each incur the full backoff.
+        for pause in [0.0,0.05] {
             if pause > 0 { Thread.sleep(forTimeInterval:pause) }
             let remaining = deadline - ProcessInfo.processInfo.systemUptime
             guard allowed(), remaining > 0 else { break }

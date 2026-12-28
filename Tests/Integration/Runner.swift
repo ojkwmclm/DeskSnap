@@ -10,6 +10,8 @@ import AppKit
     }
     static func run() throws {
         let args = CommandLine.arguments
+        let pause = URL(fileURLWithPath:args[0]).deletingLastPathComponent().appendingPathComponent("PAUSE")
+        if FileManager.default.fileExists(atPath:pause.path) { print("PAUSED before setup");return }
         let counts = args[1].split(separator:",").map { Int($0)! }
         let loops = Int(args[2])!
         let api = AXWindows()
@@ -69,6 +71,7 @@ import AppKit
             throw CocoaError(.fileReadUnknown)
         }
         for i in 1...loops {
+            if FileManager.default.fileExists(atPath:pause.path) { print("PAUSED before cycle",i);return }
             let start = clock()
             _ = controller.toggle(front:nil,unchanged:{false})
             let mid = clock()

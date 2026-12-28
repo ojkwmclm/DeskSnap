@@ -87,6 +87,8 @@ final class WorkbookScope: DesktopWindows {
     static func main() {
 
         let args = CommandLine.arguments
+        let pause = URL(fileURLWithPath:args[0]).deletingLastPathComponent().appendingPathComponent("PAUSE")
+        if FileManager.default.fileExists(atPath:pause.path) { print("PAUSED before setup");return }
         let ext = ProcessInfo.processInfo.environment["FIXTURE_EXT"] ?? "xlsx"
         let apps = ["xlsx":"com.microsoft.Excel","docx":"com.microsoft.Word","pptx":"com.microsoft.Powerpoint",
                     "txt":"com.apple.TextEdit","pdf":"com.apple.Preview","folder":"com.apple.finder",
@@ -130,6 +132,7 @@ final class WorkbookScope: DesktopWindows {
             }
         }
         for pair in args.dropFirst(2) {
+            if FileManager.default.fileExists(atPath:pause.path) { print("PAUSED before group");return }
             let fields = pair.split(separator:",")
             let n = Int(fields[0])!, loops = Int(fields[1])!
             guard n > 0 && n <= 20 && loops > 0 else {fail("arguments")}
@@ -158,6 +161,7 @@ final class WorkbookScope: DesktopWindows {
             }
             guard stable(false) else {fail("initial")}
             for i in 1...loops {
+                if FileManager.default.fileExists(atPath:pause.path) { print("PAUSED before cycle",i);return }
                 let start = clock()
                 _ = controller.toggle(front:excel.processIdentifier,unchanged:{false})
                 let mid = clock()
