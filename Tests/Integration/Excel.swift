@@ -111,6 +111,23 @@ final class WorkbookScope: DesktopWindows {
             }
             return false
         }
+        // Optionally isolate a smaller group when an earlier run has already
+        // opened all 21 fixtures. Control only these exact fixture documents.
+        if ProcessInfo.processInfo.environment["ALL_FIXTURES_OPEN"] == "1" && ext == "xlsx" {
+            guard scope.identify(20) else {fail("expected 21 temporary workbooks")}
+            let maxIndex = Int(args[2].split(separator:",")[0])!
+            for (key,window) in scope.known {
+                guard let doc = scope.value(window,"AXDocument") as? String,
+                      let index = (0...20).first(where:{scope.file($0).path == doc || scope.file($0).absoluteString == doc}) else {fail("identity")}
+                let hidden = key == scope.guardKey || index > maxIndex
+                if scope.value(window,"AXMinimized") as? Bool != hidden {
+                    AXUIElementSetMessagingTimeout(window,1.15)
+                    _ = AXUIElementSetAttributeValue(window,kAXMinimizedAttribute as CFString,hidden as CFTypeRef)
+                    Thread.sleep(forTimeInterval:0.8)
+                    guard scope.value(window,"AXMinimized") as? Bool == hidden else {fail("fixture preparation")}
+                }
+            }
+        }
         for pair in args.dropFirst(2) {
             let fields = pair.split(separator:",")
             let n = Int(fields[0])!, loops = Int(fields[1])!
