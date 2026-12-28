@@ -59,6 +59,8 @@ final class DesktopHotKey {
         return true
     }
 
+    func resync() { held = false }
+
     func stop() {
         guard let previous = active else { return }
         active = nil

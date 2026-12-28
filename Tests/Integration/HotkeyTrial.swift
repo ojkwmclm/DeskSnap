@@ -1,0 +1,91 @@
+#if HOTKEY_QA && FIXTURE
+import AppKit
+import Carbon.HIToolbox
+
+enum HotkeyTrial {
+    static func start(_ agent:Agent) {
+        DispatchQueue.global(qos:.userInitiated).async {
+            do { try run(agent); exit(0) }
+            catch { print("FAIL",error); exit(1) }
+        }
+    }
+    static func run(_ agent:Agent) throws {
+        let args = CommandLine.arguments
+        let counts = [5,3]
+        let loops = Int(args[1])!
+        let dir = URL(fileURLWithPath:args[0]).deletingLastPathComponent()
+        let programs = counts.map { _ in Process() }
+        let files = programs.map { _ in dir.appendingPathComponent(UUID().uuidString) }
+        defer {
+            for p in programs where p.isRunning { p.terminate(); p.waitUntilExit() }
+            for file in files { try? FileManager.default.removeItem(at:file) }
+        }
+        for (i,p) in programs.enumerated() {
+            p.executableURL = dir.appendingPathComponent("Group")
+            p.arguments = [String(counts[i]),files[i].path]
+            try p.run()
+        }
+        let ids = Set(programs.map(\.processIdentifier))
+        let api = AXWindows()
+        api.scope = ids
+        DispatchQueue.main.sync {agent.testScope(ids)}
+        var sequence = counts.map { _ in 0 }
+        let clock = { ProcessInfo.processInfo.systemUptime }
+        func stable(_ hidden:Bool) throws {
+            let end = clock()+18
+            var matches = 0
+            var last = [String]()
+            while clock() < end {
+                Thread.sleep(forTimeInterval:0.08)
+                let values = files.map { (try? String(contentsOf:$0,encoding:.utf8))?.split(separator:" ") ?? [] }
+                guard values.allSatisfy({ $0.count == 3 }),
+                      values.indices.allSatisfy({ Int(values[$0][0])! > sequence[$0] }) else { continue }
+                sequence = values.map { Int($0[0])! }
+                last = values.map {String($0[1])}
+                if counts.indices.allSatisfy({ values[$0][1] == String(repeating:hidden ? "1":"0",count:counts[$0])+"1" }) {
+                    matches += 1
+                    if matches == 3 { return }
+                } else { matches = 0 }
+            }
+            print("FAIL state",hidden,last,agent.testStatus())
+            throw CocoaError(.fileReadUnknown)
+        }
+        try stable(false)
+        Thread.sleep(forTimeInterval:0.6)
+        for i in 1...loops {
+            let pid = programs[(i-1)%2].processIdentifier
+            guard let front = NSRunningApplication(processIdentifier:pid) else {throw CocoaError(.fileReadUnknown)}
+            DispatchQueue.main.sync { _ = front.activate(options:[]) }
+            Thread.sleep(forTimeInterval:0.6)
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+                  let focus = api.focusedWindow(for:pid) else {print("FAIL setup focus");throw CocoaError(.fileReadUnknown)}
+            let start = clock()
+            try send()
+            try stable(true)
+            guard agent.testStatus() == (false,8,0,0) else {print("FAIL saved");throw CocoaError(.fileReadUnknown)}
+            let mid = clock()
+            try send()
+            try stable(false)
+            Thread.sleep(forTimeInterval:0.55)
+            guard agent.testStatus() == (true,0,0,0) else {print("FAIL saved after");throw CocoaError(.fileReadUnknown)}
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+                  api.focusedWindow(for:pid) == focus else {print("FAIL focus",i);throw CocoaError(.fileReadUnknown)}
+            print("PASS shortcut",i,Int((mid-start)*1000),Int((clock()-mid)*1000))
+            fflush(stdout)
+        }
+    }
+    static func send() throws {
+        try DispatchQueue.main.sync {
+            for kind in [kEventHotKeyPressed,kEventHotKeyReleased] {
+                var event:EventRef?
+                var key = EventHotKeyID(signature:0x444D5044,id:1)
+                guard CreateEvent(nil,OSType(kEventClassKeyboard),UInt32(kind),GetCurrentEventTime(),0,&event) == noErr,
+                      let event else {throw CocoaError(.fileWriteUnknown)}
+                defer {ReleaseEvent(event)}
+                guard SetEventParameter(event,EventParamName(kEventParamDirectObject),EventParamType(typeEventHotKeyID),MemoryLayout.size(ofValue:key),&key) == noErr,
+                      SendEventToEventTarget(event,GetApplicationEventTarget()) == noErr else { throw CocoaError(.fileWriteUnknown) }
+            }
+        }
+    }
+}
+#endif

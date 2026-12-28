@@ -18,80 +18,172 @@ struct ManagedWindow {
     var minimized: Bool
 }
 
+enum Outcome: Int, Equatable {
+    case confirmed, pending, uncertain, excluded, failed
+}
+enum Observation { case visible, minimized, gone, unknown }
 protocol DesktopWindows {
-    // Ordered front to back. For a Dock click also include minimized windows.
     func snapshot(only pid: pid_t?) -> [ManagedWindow]
-    func set(_ keys: [WindowKey], minimized: Bool) -> Set<WindowKey>
-    // Keys arrive in front-to-back order. Keep the front window above the
-    // others throughout the animation, even when one app owns multiple windows.
-    func restoreStack(_ keys: [WindowKey], unchanged: () -> Bool) -> Set<WindowKey>
-    func retainWindows(_ keys: Set<WindowKey>)
-    func focusedWindow(for pid: pid_t) -> WindowKey?
+    func set(_ keys:[WindowKey], minimized:Bool) -> [WindowKey:Outcome]
+    func inspect(_ keys:[WindowKey]) -> [WindowKey:Observation]
+    func retainWindows(_ keys:Set<WindowKey>)
+    func focusedWindow(for pid:pid_t) -> WindowKey?
 }
 
-// One caller per prepared window on the window worker pool. Slow peers must
-// never hold the key window until the Dock animation completes.
-final class RestoreLaunch {
-    private let background = DispatchGroup()
-    private let hasPeers: Bool
-
-    init(count:Int) {
-        hasPeers = count > 1
-        if hasPeers { for _ in 1..<count { background.enter() } }
+// Main-thread input can invalidate in-flight worker actions without waiting for AX.
+final class IntentGate {
+    struct Ticket {
+        let epoch:Int, sequence:Int
+        let time:TimeInterval
+        let front:pid_t?
     }
-
-    func begin(isTarget: Bool) {
-        guard hasPeers else { return }
-        guard isTarget else { background.leave(); return }
-        _ = background.wait(timeout:.now() + .milliseconds(20))
-        // A small offset lets Dock place A above the already starting animations.
-        Thread.sleep(forTimeInterval:0.008)
+    private let lock = NSLock()
+    private var epoch = 0, sequence = 0
+    private var pending:Ticket?
+    private var running = false
+    func enqueue(front:pid_t?, time:TimeInterval) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        sequence &+= 1
+        let ticket = Ticket(epoch:epoch,sequence:sequence,time:time,front:front)
+        // Two outstanding inversions cancel. Never drop the first accepted press.
+        if running {
+            pending = pending == nil ? ticket : nil
+            return false
+        }
+        running = true
+        pending = ticket
+        return true
+    }
+    func next() -> Ticket? {
+        lock.lock(); defer { lock.unlock() }
+        defer { pending = nil }
+        if pending == nil { running = false }
+        return pending
+    }
+    func invalidate() {
+        lock.lock(); defer { lock.unlock() }
+        epoch &+= 1
+        pending = nil
+    }
+    func valid(_ ticket:Ticket, latest:Bool = false) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return ticket.epoch == epoch && (!latest || ticket.sequence == sequence)
     }
 }
 
-// Only windows minimized by our most recent press belong to the restore group.
 final class WindowSwitch {
+    enum Phase { case idle, hidden, restoring }
     let os: DesktopWindows
-    private var saved = [WindowKey]()
-    private var retries = 0
-    init(_ os: DesktopWindows) { self.os = os }
+    private(set) var phase:Phase = .idle
+    private(set) var saved = [WindowKey]()
+    private(set) var uncertain = Set<WindowKey>()
+    private(set) var original:WindowKey?
+    private(set) var batch = 0
+    private(set) var failures = 0
+    private var awaitingHide = Set<WindowKey>()
+    private var unsent = Set<WindowKey>()
+    private var expires:TimeInterval = 0
+    private var now:()->TimeInterval
+    var failed: (Int)->Void = { _ in }
+    init(_ os:DesktopWindows, now:@escaping ()->TimeInterval = {ProcessInfo.processInfo.systemUptime}) {
+        self.os = os
+        self.now = now
+    }
     func reset() {
-        saved = []
-        retries = 0
+        phase = .idle
+        original = nil
+        saved.removeAll()
+        uncertain.removeAll()
+        unsent.removeAll()
+        awaitingHide.removeAll()
         os.retainWindows([])
     }
-    func forget(_ pid: pid_t) {
+    func forget(_ pid:pid_t) {
         saved.removeAll { $0.pid == pid }
-        os.retainWindows(Set(saved))
+        if original?.pid == pid { original = nil }
+        trim()
     }
-    func toggle(front: pid_t?, unchanged: () -> Bool) -> WindowKey? {
-        defer { os.retainWindows(Set(saved)) }
-        // The second press belongs to the previous batch, even if another
-        // window appeared or a delayed animation is still on screen.
-        if !saved.isEmpty {
-            let restored = os.restoreStack(saved, unchanged:unchanged)
-            let target = saved.first(where:restored.contains)
-            saved.removeAll(where:restored.contains)
-            if !saved.isEmpty {
-                let alreadyVisible = Set(os.snapshot(only:nil).filter { !$0.minimized }.map(\.key))
-                saved.removeAll(where:alreadyVisible.contains)
+    private func trim() {
+        unsent.formIntersection(saved)
+        awaitingHide.formIntersection(saved)
+        uncertain.formIntersection(saved)
+        if saved.isEmpty { reset() }
+        else { os.retainWindows(Set(saved)) }
+    }
+    private func report(_ count:Int) {
+        if count > 0 { failures += count; failed(count) }
+    }
+    // Only send a deferred restore if no write has yet been submitted. Called on the serial worker, including before the next press.
+    @discardableResult func reconcile() -> WindowKey? {
+        guard phase == .restoring else { return nil }
+        let states = os.inspect(saved)
+        var target = original.flatMap { states[$0] == .visible && !unsent.contains($0) ? $0 : nil }
+        if now() < expires {
+            let ready = saved.reversed().filter { unsent.contains($0) && states[$0] == .minimized }
+            if !ready.isEmpty {
+                let result = os.set(ready,minimized:false)
+                unsent.subtract(ready)
+                awaitingHide.subtract(ready)
+                if let original, result[original] == .confirmed { target = original }
+                saved.removeAll { result[$0] == .confirmed || result[$0] == .excluded }
             }
-            retries += 1
-            if retries >= 3 { reset() }
-            return target
         }
+        saved.removeAll {
+            (states[$0] == .visible && !awaitingHide.contains($0)) || states[$0] == .gone
+        }
+        if now() >= expires && !saved.isEmpty {
+            report(saved.count)
+            reset()
+        } else { trim() }
+        return target
+    }
+    func toggle(front:pid_t?, unchanged:()->Bool) -> WindowKey? {
+        if phase == .restoring {
+            // A late restore has already consumed its press. If settled, this
+            // press must start a new batch, even when CG lagged the AX reply.
+            _ = reconcile()
+            if phase == .restoring { return nil }
+        }
+        if phase == .hidden {
+            phase = .restoring
+            let states = os.inspect(saved)
+            // An accepted hide may not have taken effect yet. Do not lose
+            // ownership on the first stale visible read after a rapid toggle.
+            awaitingHide = Set(uncertain.filter { states[$0] != .minimized })
+            unsent = awaitingHide.union(saved.filter { states[$0] == .unknown || states[$0] == nil })
+            let keys = saved.reversed().filter { states[$0] == .minimized }
+            let focus = original
+            let results = os.set(keys,minimized:false)
+            saved.removeAll {
+                states[$0] == .gone || (states[$0] == .visible && !awaitingHide.contains($0)) ||
+                results[$0] == .confirmed || results[$0] == .excluded
+            }
+            uncertain = Set(saved)
+            expires = now()+4
+            trim()
+            let target = focus.flatMap { results[$0] == .confirmed ? $0 : nil }
+            let late = reconcile()
+            return unchanged() ? (target ?? late) : nil
+        }
+        batch &+= 1
         var visible = os.snapshot(only:nil).filter { !$0.minimized }.map(\.key)
-        guard !visible.isEmpty else { return nil }
-        if let pid = front {
-            let focus = os.focusedWindow(for:pid)
-            if let index = visible.firstIndex(where: { $0 == focus }) ?? visible.firstIndex(where: { $0.pid == pid }) {
-                let first = visible.remove(at:index)
-                visible.insert(first,at:0)
+        guard !visible.isEmpty else { reset(); return nil }
+        original = front.flatMap(os.focusedWindow).flatMap { visible.contains($0) ? $0 : nil }
+        if let original, let i = visible.firstIndex(of:original) {
+            visible.insert(visible.remove(at:i),at:0)
+        }
+        let results = os.set(visible,minimized:true)
+        saved = visible.filter {
+            switch results[$0] {
+            case .confirmed: return true
+            case .pending,.uncertain: uncertain.insert($0); return true
+            default: return false
             }
         }
-        let changed = os.set(visible,minimized:true)
-        saved = visible.filter(changed.contains)
-        retries = 0
+        report(visible.filter{ results[$0] == .failed }.count)
+        if let original, !saved.contains(original) { self.original = nil }
+        phase = .hidden
+        trim()
         return nil
     }
 }

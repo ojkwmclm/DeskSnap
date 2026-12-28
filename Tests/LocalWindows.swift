@@ -16,6 +16,7 @@ import AppKit
             windows[2].miniaturize(nil)
             DispatchQueue.global().async {
                 let api = AXWindows()
+                api.allowed = { true }
                 let controller = WindowSwitch(api)
                 func expect(_ flags:[Bool]) {
                     for _ in 0..<60 {

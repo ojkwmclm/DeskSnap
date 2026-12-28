@@ -1,5 +1,6 @@
 // No window titles or images are requested.
 import AppKit
+import os
 import ApplicationServices
 
 // Match AX windows to their window-server IDs so we do not touch other Spaces.
@@ -10,9 +11,29 @@ final class AXWindows: DesktopWindows {
     static let ignored = Set(["com.apple.dock", "com.apple.systemuiserver",
                               "com.apple.WindowManager", "com.apple.loginwindow", "com.dockminimize.app",
                               "org.guichuang.mac"])
+    var allowed:()->Bool = { AXIsProcessTrusted() }
+    var canFocus:()->Bool = { true }
+    #if LOCAL_WINDOWS || FIXTURE
+    var scope = Set<pid_t>()
+    #endif
+    private var watchers = [pid_t:WindowWatch]()
+    private var owners = [pid_t:NSRunningApplication]()
+    private var diagnostic = ProcessInfo.processInfo.environment["DESKSNAP_DIAGNOSTICS"] == "1"
+    private let logger = Logger(subsystem:"local.desksnap.agent",category:"AX")
+    private func trace(_ name:String, _ code:Int32, _ attempt:Int, _ element:AXUIElement) {
+        guard diagnostic else { return }
+        let token = ObjectIdentifier(element).hashValue
+        logger.debug("window=\(token,privacy:.public) op=\(name,privacy:.public) result=\(code) attempt=\(attempt)")
+    }
     // Serialized by WindowSwitch. Do not rely on an app enumerating minimized windows.
     private var savedElements: [WindowKey:AXUIElement] = [:]
+    func retainedElement(_ key:WindowKey) -> AXUIElement? { savedElements[key] }
     func retainWindows(_ keys: Set<WindowKey>) {
+        let keep = Set(keys.map(\.pid))
+        for pid in Array(watchers.keys) where !keep.contains(pid) {
+            watchers.removeValue(forKey:pid)?.stop()
+        }
+        owners = owners.filter { keep.contains($0.key) }
         savedElements = savedElements.filter { keys.contains($0.key) }
     }
 
@@ -35,63 +56,103 @@ final class AXWindows: DesktopWindows {
         #if LOCAL_WINDOWS
         guard pid == getpid() else { return false }
         #else
+        #if FIXTURE
+        guard scope.contains(pid) else { return false }
+        #endif
         guard pid != getpid() else { return false }
         #endif
         guard let app = NSRunningApplication(processIdentifier:pid),
               !app.isTerminated, !app.isHidden, app.activationPolicy == .regular else { return false }
+        if let old = owners[pid], old.isTerminated || !old.isEqual(app) { return false }
         let bundle = app.bundleIdentifier ?? ""
         return !Self.ignored.contains(bundle)
     }
 
-    private func attribute(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, key as CFString, &value) == .success else { return nil }
-        return value
+    private func read(_ e:AXUIElement,_ key:String, retries:Int = 2) -> (AXError,CFTypeRef?) {
+        for attempt in 0...retries {
+            guard allowed() else { return (.apiDisabled,nil) }
+            var value:CFTypeRef?
+            let error = AXUIElementCopyAttributeValue(e,key as CFString,&value)
+            if error == .success { return (error,value) }
+            trace(key,error.rawValue,attempt,e)
+            if error != .cannotComplete || attempt == retries { return (error,nil) }
+            Thread.sleep(forTimeInterval:0.05*Double(attempt+1))
+        }
+        return (.failure,nil)
     }
-
+    private func attribute(_ e:AXUIElement,_ key:String) -> CFTypeRef? { read(e,key).1 }
+    private func safeFlag(_ e:AXUIElement,_ key:String)->Bool {
+        let (error,value) = read(e,key)
+        return error == .attributeUnsupported || (error == .success && value as? Bool == false)
+    }
+    private func matches(_ e:AXUIElement,_ key:WindowKey)->Bool {
+        var id:CGWindowID = 0
+        var pid:pid_t = 0
+        return allowed() && eligible(key.pid) && AXUIElementGetPid(e,&pid) == .success &&
+            pid == key.pid && _AXUIElementGetWindow(e,&id) == .success && id == key.id
+    }
     private func axWindowMap(for pid: pid_t) -> [CGWindowID: AXUIElement] {
         guard eligible(pid) else { return [:] }
         let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, 0.22)
+        AXUIElementSetMessagingTimeout(app, 0.30)
         var result: [CGWindowID: AXUIElement] = [:]
         for (key, element) in savedElements where key.pid == pid { result[key.id] = element }
-        guard let list = attribute(app, kAXWindowsAttribute) as? [AXUIElement] else { return result }
+        var list = attribute(app, kAXWindowsAttribute) as? [AXUIElement] ?? []
+        if list.isEmpty && result.isEmpty && allowed() {
+            Thread.sleep(forTimeInterval:0.05)
+            list = attribute(app,kAXWindowsAttribute) as? [AXUIElement] ?? []
+        }
         for window in list {
-            AXUIElementSetMessagingTimeout(window, 0.22)
+            AXUIElementSetMessagingTimeout(window, 0.30)
             var id: CGWindowID = 0
             guard _AXUIElementGetWindow(window, &id) == .success, id != 0 else { continue }
-            result[id] = window
+            if result[id] == nil { result[id] = window }
         }
         return result
     }
 
     private func state(_ window: AXUIElement, known: Bool) -> Bool? {
+        let (sheetError,sheets) = read(window,"AXSheets")
+        guard sheetError == .attributeUnsupported || sheetError == .noValue ||
+                (sheets as? [AXUIElement])?.isEmpty == true else { return nil }
         guard let minimized = attribute(window,kAXMinimizedAttribute) as? Bool,
-              attribute(window, "AXFullScreen") as? Bool != true,
-              attribute(window,kAXModalAttribute) as? Bool != true else { return nil }
-        // On macOS 26.6 an ordinary AppKit window can become AXDialog solely
-        // while minimized. Honor its recorded identity, never an unrelated dialog.
-        if known && minimized { return true }
-        if let kind = attribute(window,kAXSubroleAttribute) as? String,
-           [kAXDialogSubrole,kAXSystemDialogSubrole,kAXFloatingWindowSubrole].contains(kind) { return nil }
+              safeFlag(window,"AXFullScreen"),safeFlag(window,kAXModalAttribute),
+              let role = attribute(window,kAXSubroleAttribute) as? String,
+              role == kAXStandardWindowSubrole || (known && minimized && role == kAXDialogSubrole)
+        else { return nil }
         return minimized
     }
 
-    // Use one work item per process for normal operations. A desktop restore can
-    // also issue independent writes to previously validated sibling windows.
-    private func parallel<Input,T>(_ inputs: [Input], work: (Input) -> [T]) -> [T] {
+    private func parallel<Input,T>(_ inputs:[Input], work:(Input)->[T])->[T] {
         let lock = NSLock()
-        var results: [T] = []
-        DispatchQueue.concurrentPerform(iterations:inputs.count) { i in
-            let items = work(inputs[i])
-            lock.lock()
-            results.append(contentsOf:items)
-            lock.unlock()
+        var results = [T]()
+        let limit = min(inputs.count,4)
+        guard limit > 0 else { return [] }
+        DispatchQueue.concurrentPerform(iterations:limit) { i in
+            for index in stride(from:i,to:inputs.count,by:limit) where self.allowed() {
+                let items = work(inputs[index])
+                lock.lock()
+                results.append(contentsOf:items)
+                lock.unlock()
+            }
         }
         return results
     }
 
-    func snapshot(only pid: pid_t?) -> [ManagedWindow] {
+    func snapshot(only pid:pid_t?) -> [ManagedWindow] {
+        // WindowServer can briefly publish an empty on-screen list while a
+        // display is being reconfigured. Retry discovery only, never a write.
+        let start = ProcessInfo.processInfo.systemUptime
+        for delay in [0.0,0.08,0.16,0.32] {
+            if delay > 0 { Thread.sleep(forTimeInterval:delay) }
+            guard allowed(), Self.noInput(since:start) || delay == 0 else { break }
+            let found = scan(only:pid)
+            if !found.isEmpty { return found }
+            if ProcessInfo.processInfo.systemUptime-start > 1.5 { break }
+        }
+        return []
+    }
+    private func scan(only pid: pid_t?) -> [ManagedWindow] {
         guard let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],
                                                     kCGNullWindowID) as? [[String:Any]] else { return [] }
         var order: [WindowKey:Int] = [:]
@@ -103,118 +164,109 @@ final class AXWindows: DesktopWindows {
             order[WindowKey(pid:owner,id:id)] = index
         }
         let pids = pid.map { [$0] } ?? Array(Set(order.keys.map(\.pid)))
-        let found: [ManagedWindow] = parallel(pids) { owner in
-            self.axWindowMap(for:owner).compactMap { id, element -> ManagedWindow? in
+        let found: [(ManagedWindow,AXUIElement)] = parallel(pids) { owner in
+            guard self.eligible(owner) else { return [] }
+            let expected = Set(order.keys.filter { $0.pid == owner }.map(\.id))
+            var map = self.axWindowMap(for:owner)
+            if !expected.isEmpty && expected.isDisjoint(with:map.keys) && self.allowed() {
+                Thread.sleep(forTimeInterval:0.12)
+                map = self.axWindowMap(for:owner)
+            }
+            return map.compactMap { id, element -> (ManagedWindow,AXUIElement)? in
                 let key = WindowKey(pid:owner,id:id)
                 guard pid != nil || order[key] != nil,
                       let minimized = self.state(element,known:self.savedElements[key] != nil),
                       minimized || order[key] != nil else { return nil }
-                return ManagedWindow(key:key, minimized:minimized)
+                return (ManagedWindow(key:key, minimized:minimized),element)
             }
         }
-        return found.sorted { (order[$0.key] ?? Int.max) < (order[$1.key] ?? Int.max) }
-    }
-
-    private func apply(_ window: AXUIElement, minimized: Bool, known: Bool) -> Bool {
-        guard state(window,known:known) == !minimized else { return false }
-        return writeVerified(window, minimized:minimized)
-    }
-
-    private func writeVerified(_ window: AXUIElement, minimized: Bool) -> Bool {
-        let key = kAXMinimizedAttribute as CFString
-        // A synchronous AppKit minimize can span the entire Dock animation. A 220 ms
-        // write timeout can lose a successful change from the restore set.
-        AXUIElementSetMessagingTimeout(window, 1.15)
-
-        // In-process AppKit AX calls run synchronously on the caller's thread.
-        func write() -> AXError {
-            #if LOCAL_WINDOWS
-            return DispatchQueue.main.sync { AXUIElementSetAttributeValue(window,key,minimized as CFTypeRef) }
-            #else
-            return AXUIElementSetAttributeValue(window,key,minimized as CFTypeRef)
-            #endif
+        if diagnostic {
+            logger.debug("CG=\(order.count) processes=\(pids.count) eligible=\(found.count)")
         }
-        let result = write()
-        // Excel may stop answering AX reads during the Dock animation. Keep the
-        // longer timeout through verification so the next workbook is reachable.
-        defer { AXUIElementSetMessagingTimeout(window, 0.25) }
-        if result == .success || result == .cannotComplete {
-            for i in 0..<6 {
-                if i > 0 { Thread.sleep(forTimeInterval:0.055) }
-                guard let now = attribute(window,kAXMinimizedAttribute) as? Bool else { break }
-                if now == minimized { return true }
-            }
-            // Keep an accepted minimize even if AX readback lagged behind the
-            // Dock animation. Restore checks the actual state before writing.
-            if result == .success { return minimized }
-            if write() == .success && minimized { return true }
-            return attribute(window,kAXMinimizedAttribute) as? Bool == minimized
-        }
-        // Some windows only expose the actual yellow button. Never substitute Cmd-H.
-        return minimized && pressMinimize(window)
-    }
-
-    private func pressMinimize(_ window: AXUIElement) -> Bool {
-        guard let button = attribute(window, kAXMinimizeButtonAttribute),
-              CFGetTypeID(button) == AXUIElementGetTypeID() else { return false }
-        let control = button as! AXUIElement
-        guard attribute(control,kAXEnabledAttribute) as? Bool == true else { return false }
-        return AXUIElementPerformAction(control,kAXPressAction as CFString) == .success
-    }
-
-    func set(_ keys: [WindowKey], minimized:Bool) -> Set<WindowKey> {
-        let grouped = Dictionary(grouping:keys,by:\.pid)
-        let changed: [(WindowKey, AXUIElement)] = parallel(Array(grouped.keys)) { pid in
-            let map = self.axWindowMap(for:pid)
-            return (grouped[pid] ?? []).compactMap { key -> (WindowKey, AXUIElement)? in
-                guard let ax = map[key.id] else { return nil }
-                let cached = self.savedElements[key]
-                if self.apply(ax,minimized:minimized,known:cached != nil) { return (key, ax) }
-                if !minimized, let cached, !CFEqual(cached,ax),
-                   self.apply(cached,minimized:false,known:true) { return (key,cached) }
-                return nil
+        for (item,element) in found {
+            if savedElements[item.key] == nil {
+                savedElements[item.key] = element
+                owners[item.key.pid] = NSRunningApplication(processIdentifier:item.key.pid)
             }
         }
+        return found.map { $0.0 }.sorted { (order[$0.key] ?? Int.max) < (order[$1.key] ?? Int.max) }
+    }
+
+    func inspect(_ keys:[WindowKey])->[WindowKey:Observation] {
+        let groups = Dictionary(grouping:keys,by:\.pid)
+        let pairs:[(WindowKey,Observation)] = parallel(Array(groups.keys)) { pid in
+            (groups[pid] ?? []).map { key in
+                guard let window = self.savedElements[key], self.eligible(pid) else { return (key,.gone) }
+                let (error,value) = self.read(window,kAXMinimizedAttribute,retries:1)
+                if error == .invalidUIElement { return (key,.gone) }
+                guard let minimized = value as? Bool else { return (key,.unknown) }
+                if !minimized { return (key,.visible) }
+                if self.watchers[pid]?.abandoned(window) == true { return (key,.gone) }
+                return (key,.minimized)
+            }
+        }
+        return Dictionary(uniqueKeysWithValues:pairs)
+    }
+
+    func set(_ keys:[WindowKey],minimized:Bool)->[WindowKey:Outcome] {
+        let groups = Dictionary(grouping:keys,by:\.pid)
         if minimized {
-            for (key, window) in changed { savedElements[key] = window }
+            for pid in groups.keys where allowed() {
+                watchers[pid] = WindowWatch(pid:pid)
+            }
         }
-        return Set(changed.map { $0.0 })
+        let deadline = ProcessInfo.processInfo.systemUptime + min(45,4+Double(keys.count)*1.5)
+        let pairs:[(WindowKey,Outcome)] = parallel(Array(groups.keys)) { pid in
+            (groups[pid] ?? []).map { key in
+                guard self.allowed(), ProcessInfo.processInfo.systemUptime < deadline,
+                      let window = self.savedElements[key] else { return (key,.failed) }
+                let result = self.apply(window,key:key,minimized:minimized)
+                self.trace(minimized ? "minimize":"restore",Int32(result.rawValue),1,window)
+                return (key,result)
+            }
+        }
+        return Dictionary(uniqueKeysWithValues:pairs)
     }
 
-    // The Dock can stack the newest animation above earlier ones. Prepare references
-    // first, including siblings, so no AX read queues behind a running animation.
-    func restoreStack(_ keys: [WindowKey], unchanged: () -> Bool) -> Set<WindowKey> {
-        guard keys.count > 1 else { return set(keys,minimized:false) }
-        let grouped = Dictionary(grouping:keys,by:\.pid)
-        let candidates: [(WindowKey,AXUIElement)] = parallel(Array(grouped.keys)) { pid in
-            let map = self.axWindowMap(for:pid)
-            return (grouped[pid] ?? []).compactMap { key in
-                guard let window = map[key.id],
-                      self.state(window,known:self.savedElements[key] != nil) == true else { return nil }
-                return (key, window)
-            }
+    private func apply(_ window:AXUIElement,key:WindowKey,minimized:Bool)->Outcome {
+        let attr = kAXMinimizedAttribute as CFString
+        let deadline = ProcessInfo.processInfo.systemUptime+2.8
+        guard matches(window,key) else { return .failed }
+        guard let old = state(window,known:!minimized) else { return .failed }
+        guard old != minimized else { return .excluded }
+        var settable:DarwinBoolean = false
+        let check = AXUIElementIsAttributeSettable(window,attr,&settable)
+        guard check == .success, settable.boolValue else {
+            trace("settable",check.rawValue,0,window)
+            return check == .success || check == .attributeUnsupported ? .excluded : .failed
         }
-        let prepared = Dictionary(uniqueKeysWithValues:candidates)
-        let order = keys.filter { prepared[$0] != nil }
-        guard let target = order.first else { return [] }
-        let launch = RestoreLaunch(count:order.count)
-        // Submit A in the same wave as the backgrounds. Wait only for dispatch,
-        // never for the other AX replies (which can take an entire animation).
-        let changed: [WindowKey] = parallel([target] + order.dropFirst().reversed()) { key in
-            guard let window = prepared[key] else { return [] }
-            launch.begin(isTarget:key == target)
-            var used = window
-            if !self.writeVerified(window,minimized:false) {
-                guard let cached = self.savedElements[key], !CFEqual(cached,window),
-                      self.apply(cached,minimized:false,known:true) else { return [] }
-                used = cached
-            }
-            if key == target && unchanged() {
-                self.correctFocus(key,window:used,since:ProcessInfo.processInfo.systemUptime,final:false)
-            }
-            return [key]
+        if minimized { watchers[key.pid]?.track(window) }
+        guard allowed(), eligible(key.pid), watchers[key.pid]?.abandoned(window) != true,
+              ProcessInfo.processInfo.systemUptime < deadline else { return .excluded }
+        AXUIElementSetMessagingTimeout(window,1.15)
+        defer { AXUIElementSetMessagingTimeout(window,0.30) }
+        #if LOCAL_WINDOWS
+        let error:AXError = DispatchQueue.main.sync {
+            guard self.allowed() else { return .apiDisabled }
+            return AXUIElementSetAttributeValue(window,attr,minimized as CFTypeRef)
         }
-        return Set(changed)
+        #else
+        let error = AXUIElementSetAttributeValue(window,attr,minimized as CFTypeRef)
+        #endif
+        trace("AXWrite",error.rawValue,1,window)
+        guard error == .success || error == .cannotComplete else { return .failed }
+        // A timed out request may already be in the application's event queue.
+        // Only poll here. Never replay a write just because its reply was lost.
+        for pause in [0.0,0.05,0.10,0.20,0.35,0.35,0.35,0.35] {
+            if pause > 0 { Thread.sleep(forTimeInterval:pause) }
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            guard allowed(), remaining > 0 else { break }
+            AXUIElementSetMessagingTimeout(window,Float(min(1.15,remaining)))
+            let (status,value) = read(window,kAXMinimizedAttribute,retries:0)
+            if status == .invalidUIElement { return .excluded }
+            if value as? Bool == minimized { return .confirmed }
+        }
+        return error == .success ? .pending : .uncertain
     }
 
     static func noInput(since start:TimeInterval) -> Bool {
@@ -226,7 +278,7 @@ final class AXWindows: DesktopWindows {
     func correctFocus(_ key: WindowKey, window prepared: AXUIElement? = nil, since start: TimeInterval,
                               final: Bool) {
         guard eligible(key.pid), let app = NSRunningApplication(processIdentifier:key.pid),
-              Self.noInput(since:start) else { return }
+              canFocus() && allowed() && Self.noInput(since:start) else { return }
         func inFront() -> Bool {
             NSWorkspace.shared.frontmostApplication?.processIdentifier == key.pid
         }
@@ -237,29 +289,30 @@ final class AXWindows: DesktopWindows {
                 final:final)
         }
         // Leave the normal handoff from Dock alone, including the window list.
-        guard needsCorrection(), Self.noInput(since:start),
+        guard needsCorrection(), canFocus() && allowed() && Self.noInput(since:start),
               let window = prepared ?? axWindowMap(for:key.pid)[key.id],
-              Self.noInput(since:start) else { return }
+              canFocus() && allowed() && Self.noInput(since:start) else { return }
+        guard matches(window,key), state(window,known:false) == false else { return }
         let appAX = AXUIElementCreateApplication(key.pid)
         AXUIElementSetMessagingTimeout(appAX,0.25)
         if !inFront() {
             DispatchQueue.main.sync {
-                if Self.noInput(since:start) { _ = app.activate(options:[]) }
+                if canFocus() && allowed() && Self.noInput(since:start) { _ = app.activate(options:[]) }
             }
-            guard Self.noInput(since:start) else { return }
-            if !inFront() {
+            guard canFocus() && allowed() && Self.noInput(since:start) else { return }
+            if !inFront() && canFocus() && allowed() && Self.noInput(since:start) {
                 AXUIElementSetAttributeValue(appAX,kAXFrontmostAttribute as CFString,kCFBooleanTrue)
             }
             guard needsCorrection() else { return }
         }
-        guard Self.noInput(since:start) else { return }
+        guard canFocus() && allowed() && Self.noInput(since:start) else { return }
         AXUIElementSetAttributeValue(appAX,kAXFocusedWindowAttribute as CFString,window)
         guard needsCorrection() else { return }
-        if attribute(window,kAXMainAttribute) as? Bool != true && Self.noInput(since:start) {
+        if attribute(window,kAXMainAttribute) as? Bool != true && canFocus() && allowed() && Self.noInput(since:start) {
             AXUIElementSetAttributeValue(window,kAXMainAttribute as CFString,kCFBooleanTrue)
             guard needsCorrection() else { return }
         }
-        guard Self.noInput(since:start) else { return }
+        guard canFocus() && allowed() && Self.noInput(since:start) else { return }
         AXUIElementPerformAction(window,kAXRaiseAction as CFString)
     }
 

@@ -1,11 +1,13 @@
 import AppKit
 // Draw each macOS representation separately, snapping the small glyph to pixels.
+guard CommandLine.arguments.count == 2 else { throw CocoaError(.fileWriteInvalidFileName) }
 let folder = URL(fileURLWithPath: CommandLine.arguments[1])
+try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
 for points in [16,32,128,256,512] {
     for scale in [1,2] {
         let n = points * scale
-        let rep = NSBitmapImageRep(bitmapDataPlanes:nil,pixelsWide:n,pixelsHigh:n,bitsPerSample:8,samplesPerPixel:4,hasAlpha:true,isPlanar:false,colorSpaceName:.deviceRGB,bytesPerRow:0,bitsPerPixel:0)!
-        let context = NSGraphicsContext(bitmapImageRep:rep)!
+        guard let rep = NSBitmapImageRep(bitmapDataPlanes:nil,pixelsWide:n,pixelsHigh:n,bitsPerSample:8,samplesPerPixel:4,hasAlpha:true,isPlanar:false,colorSpaceName:.deviceRGB,bytesPerRow:0,bitsPerPixel:0),
+        let context = NSGraphicsContext(bitmapImageRep:rep) else { throw CocoaError(.fileWriteUnknown) }
         NSGraphicsContext.current = context
         let c = context.cgContext
         c.scaleBy(x:CGFloat(n)/1024,y:CGFloat(n)/1024)
@@ -43,6 +45,7 @@ for points in [16,32,128,256,512] {
         c.strokePath()
         NSGraphicsContext.current = nil
         let name = "icon_\(points)x\(points)"+(scale==2 ? "@2x":"")+".png"
-        try rep.representation(using:.png,properties:[:])!.write(to:folder.appendingPathComponent(name))
+        guard let data = rep.representation(using:.png,properties:[:]) else { throw CocoaError(.fileWriteUnknown) }
+        try data.write(to:folder.appendingPathComponent(name))
     }
 }

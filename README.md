@@ -39,3 +39,15 @@ bash build.sh
 ```
 
 The script builds **DeskSnap.app** for the current CPU architecture, signs it locally, verifies the signature, and runs simulated hotkey and window tests. No third-party packages are required. To regenerate the icon before building, run `bash Tools/borderless.sh`.
+
+## 1.0.4 local candidate
+
+The candidate is under validation. The public release link above does not install this candidate. Builds go into a fresh directory under `.build/candidates` after the simulated checks pass. The build script verifies the signed archive again after extraction. It never replaces an installed app. This local build is ad hoc signed and has no Apple notarization.
+
+The desktop is the Window Server's set of on-screen, normal-layer windows across the currently visible displays. Covered windows can participate. Browser tabs are not separate windows. DeskSnap skips hidden apps, floating panels, dialogs, full-screen windows and windows without a writable minimize attribute. It does not hide entire applications. A change of Space or connected displays, sleep or a session change invalidates the current batch. A request already sent to another app cannot be recalled.
+
+The first press records eligible windows and the original focused window separately. A restore skips windows already visible. If you restore everything manually before the second press, that press ends the batch. Where an application delivers AX notifications, manually reopening and minimizing a window releases it from the batch. Apps without reliable notifications may not expose this sequence. New windows are left alone during restore. Focus correction is cancelled on newer input. Repeated key-down events during a hold count once. Pairs of queued toggles can cancel while a previous operation finishes.
+
+A successful AX request alone does not confirm a state change. The worker polls for completion, retains uncertain results and allows up to four seconds of follow-up reconciliation after the initial restore pass. An unavailable application can delay these checks. After partial failure, use the Dock for any remaining windows. See Console under subsystem `local.desksnap.agent` for counts. Optional local debug logging with `DESKSNAP_DIAGNOSTICS=1` uses process-local tokens and AX result codes. No title, path or keystroke content is logged.
+
+The minimum deployment target is macOS 14. The current test host is Apple silicon on macOS 27.3.1. Other OS versions and physical display changes remain unverified. For local AppKit checks use `LOCAL_WINDOWS=1 bash build.sh`. With Accessibility permission, `bash Tests/Integration/run.sh 5,3 3` runs three cycles on private fixture processes and leaves existing desktop applications alone. See [test notes](Tests/Integration/README.md).

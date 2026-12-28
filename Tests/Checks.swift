@@ -1,81 +1,177 @@
 import Foundation
 import Carbon.HIToolbox
-final class Fake: DesktopWindows {
-    var items = [ManagedWindow]()
-    var fail = false
-    func snapshot(only pid:pid_t?) -> [ManagedWindow] { items }
-    func focusedWindow(for pid:pid_t) -> WindowKey? { nil }
-    func retainWindows(_ keys:Set<WindowKey>) {}
-    func set(_ keys:[WindowKey], minimized:Bool) -> Set<WindowKey> {
-        if fail { return [] }
-        var done = Set<WindowKey>()
-        for i in items.indices where keys.contains(items[i].key) && items[i].minimized != minimized {
-            items[i].minimized = minimized
-            done.insert(items[i].key)
+
+final class Fake:DesktopWindows {
+    var items:[ManagedWindow]
+    var clock:TimeInterval = 0
+    var complete = [WindowKey:TimeInterval]()
+    var delays = [WindowKey:TimeInterval]()
+    var lateHide:WindowKey?
+    var denied = Set<WindowKey>()
+    var gone = Set<WindowKey>()
+    var unknown = Set<WindowKey>()
+    var writes = [(WindowKey,Bool)]()
+    var retained = Set<WindowKey>()
+    var focus:WindowKey?
+    init(_ count:Int = 8) {
+        items = (0...count).map { i in
+            ManagedWindow(key:WindowKey(pid:i < 5 ? 1 : 2,id:UInt32(i)),minimized:i == count)
         }
-        return done
+        focus = items[0].key
     }
-    func restoreStack(_ keys:[WindowKey], unchanged:()->Bool) -> Set<WindowKey> {
-        set(keys,minimized:false)
+    func snapshot(only pid:pid_t?)->[ManagedWindow] { items.filter { !gone.contains($0.key) } }
+    func focusedWindow(for pid:pid_t)->WindowKey? { focus?.pid == pid ? focus : nil }
+    func retainWindows(_ keys:Set<WindowKey>) { retained = keys }
+    func inspect(_ keys:[WindowKey])->[WindowKey:Observation] {
+        var result = [WindowKey:Observation]()
+        for i in items.indices where keys.contains(items[i].key) {
+            let k = items[i].key
+            if let end = complete[k], end <= clock {
+                items[i].minimized = false
+                complete[k] = nil
+            }
+            result[k] = gone.contains(k) ? .gone : unknown.contains(k) ? .unknown :
+                items[i].minimized ? .minimized : .visible
+        }
+        return result
+    }
+    func set(_ keys:[WindowKey],minimized:Bool)->[WindowKey:Outcome] {
+        var result = [WindowKey:Outcome]()
+        for key in keys {
+            precondition(!gone.contains(key) && !unknown.contains(key))
+            let i = items.firstIndex { $0.key == key }!
+            guard !denied.contains(key) else { result[key] = .failed; continue }
+            precondition(items[i].minimized != minimized)
+            writes.append((key,minimized))
+            if minimized && key == lateHide {
+                result[key] = .uncertain
+            } else if !minimized, let d = delays[key] {
+                complete[key] = clock+d
+                result[key] = key.id % 2 == 0 ? .pending : .uncertain
+            } else {
+                items[i].minimized = minimized
+                result[key] = .confirmed
+            }
+        }
+        return result
     }
 }
-final class Keys: DesktopKeyRegistry {
-    var onEvent: ((UInt32,Bool)->Bool)?
-    func install(keyCode: UInt32,modifiers: UInt32,id:UInt32) -> Bool {
-        keyCode == UInt32(kVK_ANSI_D) && modifiers == UInt32(cmdKey)
+final class Keys:DesktopKeyRegistry {
+    var enabled = true
+    var onEvent:((UInt32,Bool)->Bool)?
+    func install(keyCode:UInt32,modifiers:UInt32,id:UInt32)->Bool {
+        enabled && keyCode == UInt32(kVK_ANSI_D) && modifiers == UInt32(cmdKey)
     }
     func remove(id:UInt32) {}
 }
+
 @main enum Checks {
- static func main() {
-    let k = Keys()
-    var count = 0
-    let hot = DesktopHotKey(registry:k) { count += 1 }
-    precondition(hot.register(.commandD))
-    for flag in [true,true,false,true,false] { precondition(k.onEvent?(1,flag) == true) }
-    precondition(count == 2)
-    let os = Fake(), w = WindowSwitch(os)
-    // Multiple workbooks can share a process. Restore only the visible pair.
-    let excel = Fake(), batch = WindowSwitch(excel)
-    excel.items = (1...3).map { ManagedWindow(key:WindowKey(pid:42,id:UInt32($0)),minimized:$0 == 3) }
-    for _ in 0..<3 {
-        precondition(batch.toggle(front:42,unchanged:{true}) == nil)
-        precondition(excel.items.allSatisfy(\.minimized))
-        precondition(batch.toggle(front:42,unchanged:{true}) == excel.items[0].key)
-        precondition(excel.items.map(\.minimized) == [false,false,true])
+    static func main() {
+        let k = Keys()
+        var count = 0
+        let hot = DesktopHotKey(registry:k) { count += 1 }
+        precondition(hot.register(.commandD))
+        for flag in [true,true,false,true,false] { precondition(k.onEvent?(1,flag) == true) }
+        precondition(count == 2)
+        for _ in 0..<500 { _ = k.onEvent?(1,true) }
+        precondition(count == 3)
+        hot.resync()
+        _ = k.onEvent?(1,true)
+        precondition(count == 4)
+        hot.stop()
+        k.enabled = false
+        precondition(!hot.register(.commandD))
+        k.enabled = true
+        precondition(hot.register(.commandD) && k.onEvent?(1,true) == false)
+        for n in 1...100 {
+            let gate = IntentGate()
+            precondition(gate.enqueue(front:1,time:0))
+            let first = gate.next()!
+            for i in 1..<n { precondition(!gate.enqueue(front:1,time:Double(i)*0.03)) }
+            precondition(gate.valid(first,latest:true) == (n == 1))
+            precondition((gate.next() != nil) == (n%2 == 0))
+            precondition(gate.next() == nil)
+            gate.invalidate()
+            precondition(!gate.valid(first))
+        }
+        print("PASS hotkey hold, lost release resync, stale ID, conflict, intent parity 1...100, cancellation")
+        let fake = Fake()
+        let batch = WindowSwitch(fake,now:{fake.clock})
+        func toggle()->WindowKey? { batch.toggle(front:1,unchanged:{true}) }
+        let keys = fake.items.map(\.key)
+        for _ in 0..<100 {
+            _ = toggle()
+            precondition(fake.items.allSatisfy(\.minimized) && batch.saved.count == 8)
+            precondition(toggle() == keys[0] && batch.saved.isEmpty && fake.retained.isEmpty)
+            precondition(fake.items.filter(\.minimized).count == 1)
+        }
+        fake.delays = Dictionary(uniqueKeysWithValues:keys.prefix(5).map { ($0,2.5) })
+        _ = toggle()
+        _ = toggle()
+        precondition(batch.saved.count == 5 && batch.phase == .restoring)
+        fake.clock = 3
+        _ = toggle()
+        precondition(batch.phase == .hidden && batch.saved.count == 8)
+        fake.delays = [:]
+        _ = toggle()
+        precondition(batch.phase == .idle)
+        print("PASS 100 cycles, protected sibling, 8 restored/3 confirmed, next press starts fresh")
+        _ = toggle()
+        for i in 0..<8 { fake.items[i].minimized = false }
+        fake.items.append(ManagedWindow(key:WindowKey(pid:4,id:20),minimized:false))
+        precondition(toggle() == nil && batch.phase == .idle && !fake.items.last!.minimized)
+        _ = toggle()
+        fake.items[0].minimized = false
+        fake.gone.insert(keys[1])
+        batch.forget(2)
+        precondition(toggle() == nil && !fake.items[0].minimized && fake.items[1].minimized)
+        precondition(fake.items[6].minimized && batch.saved.isEmpty)
+        _ = toggle()
+        batch.reset()
+        precondition(batch.saved.isEmpty && fake.retained.isEmpty)
+        print("PASS manual restore all/partial, intervening window, closed window, app exit, no substitute focus, Space reset")
+        var seed:UInt64 = 12345
+        func random()->UInt64 { seed = seed &* 6364136223846793005 &+ 1; return seed >> 32 }
+        let times = [0.10,0.219,0.22,0.221,0.249,0.25,0.251,0.65,1.149,1.15,1.151,1.50,2.50]
+        for _ in 0..<5000 {
+            let os = Fake()
+            let w = WindowSwitch(os,now:{os.clock})
+            for key in keys.prefix(8) {
+                if random()%11 == 0 { os.denied.insert(key) }
+                if random()%2 == 0 { os.delays[key] = times[Int(random()%UInt64(times.count))] }
+            }
+            _ = w.toggle(front:1,unchanged:{true})
+            let assigned = Set(keys.prefix(8)).subtracting(os.denied)
+            precondition(os.retained == assigned)
+            for key in assigned where random()%5 == 0 { os.unknown.insert(key) }
+            _ = w.toggle(front:1,unchanged:{true})
+            os.unknown = []
+            os.clock = 0.15
+            _ = w.reconcile()
+            os.clock = 3.5
+            _ = w.reconcile()
+            precondition(w.phase == .idle && os.retained.isEmpty && os.items.last!.minimized)
+            precondition(os.writes.count == 2*assigned.count && os.items.dropLast().allSatisfy { !$0.minimized })
+        }
+        let slow = Fake(1)
+        slow.lateHide = keys[0]
+        let late = WindowSwitch(slow,now:{slow.clock})
+        _ = late.toggle(front:1,unchanged:{true})
+        _ = late.toggle(front:1,unchanged:{true})
+        precondition(late.phase == .restoring && slow.writes.count == 1)
+        slow.clock = 0.25
+        slow.items[0].minimized = true
+        _ = late.reconcile()
+        precondition(late.phase == .idle && slow.writes.count == 2 && !slow.items[0].minimized)
+        print("PASS stale visible read after accepted minimize, one deferred restore")
+        let stalled = Fake()
+        let manager = WindowSwitch(stalled,now:{stalled.clock})
+        _ = manager.toggle(front:1,unchanged:{true})
+        stalled.unknown = Set(keys)
+        _ = manager.toggle(front:1,unchanged:{true})
+        stalled.clock = 5
+        _ = manager.reconcile()
+        precondition(manager.phase == .idle && manager.failures == 8 && stalled.writes.count == 8)
+        print("PASS 5000 deterministic fault combinations, unknown read, pending/uncertain reply, timeout without duplicate writes")
     }
-    print("PASS same-process window group and pre-minimized sibling")
-    os.items = (1...3).map { ManagedWindow(key:WindowKey(pid:Int32($0),id:UInt32($0)),minimized:$0 == 3) }
-    func toggle() -> WindowKey? { w.toggle(front:2,unchanged:{true}) }
-    for _ in 0..<100 {
-        precondition(toggle() == nil && os.items.allSatisfy(\.minimized))
-        precondition(toggle()?.pid == 2 && os.items.map(\.minimized) == [false,false,true])
-    }
-    _ = toggle()
-    os.fail = true
-    precondition(toggle() == nil)
-    os.fail = false
-    w.forget(2)
-    precondition(toggle()?.pid == 1 && os.items.map(\.minimized) == [false,true,true])
-    _ = toggle()
-    w.reset()
-    precondition(toggle() == nil && os.items.allSatisfy(\.minimized))
-    os.items[0].minimized = false
-    os.items[1].minimized = false
-    _ = toggle()
-    let extra = ManagedWindow(key:WindowKey(pid:4,id:4),minimized:false)
-    os.items.append(extra)
-    guard toggle()?.pid == 2, os.items.map(\.minimized) == [false,false,true,false] else {
-        print("FAIL second press replaced the saved group when a new window appeared")
-        exit(1)
-    }
-    _ = toggle()
-    os.items[0].minimized = false
-    _ = toggle()
-    precondition(os.items.map(\.minimized) == [false,false,true,false])
-    _ = toggle()
-    precondition(os.items.allSatisfy(\.minimized))
-    print("PASS intervening window, manual partial restore and next cycle")
-    print("PASS command-D, held key, 100 cycles, focus, pre-minimized, retry, exit, Space reset")
- }
 }
