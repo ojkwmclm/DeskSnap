@@ -45,7 +45,13 @@ import AppKit
                     if matches == 3 { return }
                 } else { matches = 0 }
             }
-            print("FAIL window state",hidden,last)
+            let current = api.inspect(controller.saved)
+            print("FAIL window state",hidden,last,"saved",controller.saved.count,
+                  "pending",controller.uncertain.count,"failures",controller.failures,
+                  "AX visible",current.values.filter{$0 == .visible}.count,
+                  "AX minimized",current.values.filter{$0 == .minimized}.count,
+                  "AX unknown",current.values.filter{$0 == .unknown}.count,
+                  "AX gone",current.values.filter{$0 == .gone}.count)
             throw CocoaError(.fileReadUnknown)
         }
         try stable(false)

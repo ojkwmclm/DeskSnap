@@ -82,6 +82,7 @@ final class WorkbookScope: DesktopWindows {
         }
     }
 }
+#if !MIXED
 @main enum ExcelTest {
     static func main() {
 
@@ -175,3 +176,4 @@ final class WorkbookScope: DesktopWindows {
         }
     }
 }
+#endif

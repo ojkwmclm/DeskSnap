@@ -156,14 +156,32 @@ final class Keys:DesktopKeyRegistry {
         let slow = Fake(1)
         slow.lateHide = keys[0]
         let late = WindowSwitch(slow,now:{slow.clock})
+        late.wait = { slow.clock += $0 }
         _ = late.toggle(front:1,unchanged:{true})
         _ = late.toggle(front:1,unchanged:{true})
         precondition(late.phase == .restoring && slow.writes.count == 1)
-        slow.clock = 0.25
+        slow.clock += 0.25
         slow.items[0].minimized = true
         _ = late.reconcile()
         precondition(late.phase == .idle && slow.writes.count == 2 && !slow.items[0].minimized)
         print("PASS stale visible read after accepted minimize, one deferred restore")
+        let delayed = Fake(5)
+        delayed.lateHide = keys[0]
+
+        let verified = WindowSwitch(delayed,now:{delayed.clock})
+        verified.wait = { delay in
+            delayed.unknown.insert(keys[0])
+            delayed.clock += delay
+            if delayed.clock >= 0.65 {
+                delayed.unknown.removeAll()
+                delayed.items[0].minimized = true
+            }
+        }
+        _ = verified.toggle(front:1,unchanged:{true})
+        precondition(verified.uncertain.isEmpty && delayed.writes.count == 5 && verified.saved.count == 5)
+        _ = verified.toggle(front:1,unchanged:{true})
+        precondition(verified.phase == .idle && delayed.writes.count == 10)
+        print("PASS five-window batch with one delayed minimize and no repeat write")
         let stalled = Fake()
         let manager = WindowSwitch(stalled,now:{stalled.clock})
         _ = manager.toggle(front:1,unchanged:{true})

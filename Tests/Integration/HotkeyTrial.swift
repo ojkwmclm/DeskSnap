@@ -60,11 +60,11 @@ enum HotkeyTrial {
             guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
                   let focus = api.focusedWindow(for:pid) else {print("FAIL setup focus");throw CocoaError(.fileReadUnknown)}
             let start = clock()
-            try send()
+            try send(ids)
             try stable(true)
             guard agent.testStatus() == (false,8,0,0) else {print("FAIL saved");throw CocoaError(.fileReadUnknown)}
             let mid = clock()
-            try send()
+            try send(ids)
             try stable(false)
             Thread.sleep(forTimeInterval:0.55)
             guard agent.testStatus() == (true,0,0,0) else {print("FAIL saved after");throw CocoaError(.fileReadUnknown)}
@@ -74,7 +74,24 @@ enum HotkeyTrial {
             fflush(stdout)
         }
     }
-    static func send() throws {
+    static func send(_ ids:Set<pid_t>) throws {
+        #if GLOBAL_TRIAL
+        try DispatchQueue.main.sync {
+            let modifiers:CGEventFlags = [.maskCommand,.maskAlternate,.maskShift,.maskControl]
+            let clear = CGEventSource.flagsState(.hidSystemState).intersection(modifiers).isEmpty &&
+                CGEventSource.flagsState(.combinedSessionState).intersection(modifiers).isEmpty
+            let trusted = CGPreflightPostEventAccess() && AXIsProcessTrusted()
+            let foreground = ids.contains(NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1)
+            guard clear, trusted, foreground,
+                  let down = CGEvent(keyboardEventSource:nil,virtualKey:CGKeyCode(kVK_ANSI_D),keyDown:true),
+                  let up = CGEvent(keyboardEventSource:nil,virtualKey:CGKeyCode(kVK_ANSI_D),keyDown:false)
+            else {print("STOP fixtureFront",foreground,"modifiersClear",clear,"trusted",trusted); throw CocoaError(.userCancelled)}
+            down.flags = .maskCommand
+            up.flags = []
+            down.post(tap:.cghidEventTap)
+            up.post(tap:.cghidEventTap)
+        }
+        #else
         try DispatchQueue.main.sync {
             for kind in [kEventHotKeyPressed,kEventHotKeyReleased] {
                 var event:EventRef?
@@ -86,6 +103,7 @@ enum HotkeyTrial {
                       SendEventToEventTarget(event,GetApplicationEventTarget()) == noErr else { throw CocoaError(.fileWriteUnknown) }
             }
         }
+        #endif
     }
 }
 #endif

@@ -85,6 +85,7 @@ final class WindowSwitch {
     private var expires:TimeInterval = 0
     private var now:()->TimeInterval
     var failed: (Int)->Void = { _ in }
+    var wait:(TimeInterval)->Void = { Thread.sleep(forTimeInterval:$0) }
     init(_ os:DesktopWindows, now:@escaping ()->TimeInterval = {ProcessInfo.processInfo.systemUptime}) {
         self.os = os
         self.now = now
@@ -137,6 +138,20 @@ final class WindowSwitch {
         } else { trim() }
         return target
     }
+    // A write can outlive its per-window readback deadline. Check only
+    // outstanding keys after the other applications have finished, without
+    // repeating the action. Keep unknowns distinct for the next inversion.
+    private func confirmHides() {
+        guard !uncertain.isEmpty else { return }
+        let until = now()+3
+        for pause in [0.0,0.05,0.1,0.2,0.35,0.5,0.6,0.7] {
+            if uncertain.isEmpty || now()+pause >= until { break }
+            if pause > 0 { wait(pause) }
+            let result = os.inspect(Array(uncertain))
+            uncertain = uncertain.filter { result[$0] != .minimized && result[$0] != .gone }
+            saved.removeAll { result[$0] == .gone }
+        }
+    }
     func toggle(front:pid_t?, unchanged:()->Bool) -> WindowKey? {
         if phase == .restoring {
             // A late restore has already consumed its press. If settled, this
@@ -180,6 +195,7 @@ final class WindowSwitch {
             default: return false
             }
         }
+        confirmHides()
         report(visible.filter{ results[$0] == .failed }.count)
         if let original, !saved.contains(original) { self.original = nil }
         phase = .hidden
