@@ -19,7 +19,7 @@ struct ManagedWindow {
 }
 
 enum Outcome: Int, Equatable {
-    case confirmed, pending, uncertain, excluded, failed
+    case confirmed, pending, uncertain, excluded, failed, notSubmitted
 }
 enum Observation { case visible, minimized, gone, unknown }
 protocol DesktopWindows {
@@ -169,6 +169,9 @@ final class WindowSwitch {
             let keys = saved.reversed().filter { states[$0] == .minimized }
             let focus = original
             let results = os.set(keys,minimized:false)
+            // A preflight timeout is safe to revisit once. An AX write with
+            // an ambiguous reply must never enter this set.
+            unsent.formUnion(keys.filter { results[$0] == .notSubmitted })
             saved.removeAll {
                 states[$0] == .gone || (states[$0] == .visible && !awaitingHide.contains($0)) ||
                 results[$0] == .confirmed || results[$0] == .excluded
@@ -187,7 +190,14 @@ final class WindowSwitch {
         if let original, let i = visible.firstIndex(of:original) {
             visible.insert(visible.remove(at:i),at:0)
         }
-        let results = os.set(visible,minimized:true)
+        var results = os.set(visible,minimized:true)
+        let retry = visible.filter { results[$0] == .notSubmitted }
+        if !retry.isEmpty {
+            wait(0.15)
+            let observed = os.inspect(retry)
+            let stillVisible = retry.filter { observed[$0] == .visible }
+            results.merge(os.set(stillVisible,minimized:true)) { _,new in new }
+        }
         saved = visible.filter {
             switch results[$0] {
             case .confirmed: return true
@@ -196,7 +206,7 @@ final class WindowSwitch {
             }
         }
         confirmHides()
-        report(visible.filter{ results[$0] == .failed }.count)
+        report(visible.filter{ results[$0] == .failed || results[$0] == .notSubmitted }.count)
         if let original, !saved.contains(original) { self.original = nil }
         phase = .hidden
         trim()

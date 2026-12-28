@@ -224,7 +224,7 @@ final class AXWindows: DesktopWindows {
     func set(_ keys:[WindowKey],minimized:Bool)->[WindowKey:Outcome] {
         let groups = Dictionary(grouping:keys,by:\.pid)
         if minimized {
-            for pid in groups.keys where allowed() {
+            for pid in groups.keys where allowed() && watchers[pid] == nil {
                 watchers[pid] = WindowWatch(pid:pid)
             }
         }
@@ -244,15 +244,18 @@ final class AXWindows: DesktopWindows {
     private func apply(_ window:AXUIElement,key:WindowKey,minimized:Bool)->Outcome {
         let attr = kAXMinimizedAttribute as CFString
         let deadline = ProcessInfo.processInfo.systemUptime+2.8
+        defer { AXUIElementSetMessagingTimeout(window,0.30) }
         // All retries end before the first write. An unresponsive sibling
         // can temporarily block identity and settable checks as well as reads.
         for attempt in 0...2 {
             if attempt > 0 { Thread.sleep(forTimeInterval:0.08*Double(attempt)) }
-            guard allowed(), ProcessInfo.processInfo.systemUptime < deadline else { return .failed }
+            guard allowed() else { return .failed }
+            guard ProcessInfo.processInfo.systemUptime < deadline else { return .notSubmitted }
+            if attempt > 0 { AXUIElementSetMessagingTimeout(window,0.65) }
             guard matches(window,key) else {
                 trace("identity",-1,attempt,window)
                 if attempt < 2 { continue }
-                return .failed
+                return .notSubmitted
             }
             guard let old = state(window,known:!minimized) else {
                 trace("qualification",-1,attempt,window)
@@ -268,6 +271,7 @@ final class AXWindows: DesktopWindows {
             if check == .success && settable.boolValue { break }
             trace("settable",check == .success ? -1:check.rawValue,attempt,window)
             if (check == .cannotComplete || check == .success) && attempt < 2 { continue }
+            if check == .cannotComplete { return .notSubmitted }
             return check == .success || check == .attributeUnsupported ? .excluded : .failed
         }
         if minimized { watchers[key.pid]?.track(window) }
@@ -277,10 +281,9 @@ final class AXWindows: DesktopWindows {
         }
         guard ProcessInfo.processInfo.systemUptime < deadline else {
             trace("preflightTimeout",-1,0,window)
-            return .failed
+            return .notSubmitted
         }
         AXUIElementSetMessagingTimeout(window,1.15)
-        defer { AXUIElementSetMessagingTimeout(window,0.30) }
         #if LOCAL_WINDOWS
         let error:AXError = DispatchQueue.main.sync {
             guard self.allowed() else { return .apiDisabled }

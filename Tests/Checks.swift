@@ -7,6 +7,7 @@ final class Fake:DesktopWindows {
     var complete = [WindowKey:TimeInterval]()
     var delays = [WindowKey:TimeInterval]()
     var lateHide:WindowKey?
+    var stalledPreflight = Set<WindowKey>()
     var denied = Set<WindowKey>()
     var gone = Set<WindowKey>()
     var unknown = Set<WindowKey>()
@@ -40,6 +41,7 @@ final class Fake:DesktopWindows {
         for key in keys {
             precondition(!gone.contains(key) && !unknown.contains(key))
             let i = items.firstIndex { $0.key == key }!
+            if stalledPreflight.remove(key) != nil { result[key] = .notSubmitted; continue }
             guard !denied.contains(key) else { result[key] = .failed; continue }
             precondition(items[i].minimized != minimized)
             writes.append((key,minimized))
@@ -182,6 +184,16 @@ final class Keys:DesktopKeyRegistry {
         _ = verified.toggle(front:1,unchanged:{true})
         precondition(verified.phase == .idle && delayed.writes.count == 10)
         print("PASS five-window batch with one delayed minimize and no repeat write")
+        let transport = Fake(5)
+        let retried = WindowSwitch(transport)
+        retried.wait = { _ in }
+        transport.stalledPreflight.insert(keys[1])
+        _ = retried.toggle(front:1,unchanged:{true})
+        precondition(retried.saved.count == 5 && transport.writes.count == 5)
+        transport.stalledPreflight.insert(keys[0])
+        precondition(retried.toggle(front:1,unchanged:{true}) == keys[0])
+        precondition(retried.phase == .idle && transport.writes.count == 10)
+        print("PASS preflight failure before both directions, exactly one write per window")
         let stalled = Fake()
         let manager = WindowSwitch(stalled,now:{stalled.clock})
         _ = manager.toggle(front:1,unchanged:{true})
