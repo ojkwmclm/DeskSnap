@@ -28,3 +28,15 @@ For an explicitly authorized global event run, compile HotkeyTrial.swift with al
 To run the mixed office test, compile Excel.swift and Mixed.swift together with `-D FIXTURE -D MIXED` and the same window sources as the Excel test. Pass the Excel directory, office fixture directory and either folder or docx. Open Excel fixtures 00–05 first, with only 00 minimized. Start the peer app first. A UUID and window ID distinguish new Finder windows from preexisting folders.
 
 For a graceful pause, place an empty file named `PAUSE` beside each active test executable. The runner finishes the current minimize/restore cycle, prints a pause marker and returns without starting the next cycle. New invocations using that directory exit before fixture setup. A pause marker is not a passing result. Verify the intended cycle count in the log. Remove the marker only when ready to start another run.
+
+### Safari fixtures
+
+Safari can omit AXDocument and reuse an existing window for successive file opens. On a disposable desktop, open only the generated 00 HTML file in its own Safari window with no other tabs. Use a freshly generated documents.py directory with an absolute path. Run the following from the repository after creating .build/integration.
+
+```sh
+swiftc -O -D MIXED -D FIXTURE Sources/{AXWindows,WindowSwitch,WindowWatch}.swift Tests/Integration/{Excel,SafariFixture}.swift -o .build/integration/SafariFixture
+.build/integration/SafariFixture "$absolute_directory" 1 12
+FIXTURE_EXT=html .build/integration/Excel "$absolute_directory" 1,1 2,1 3,1 5,1 8,1 12,1
+```
+
+The setup driver checks the fixture bytes, matches the visible local AXWebArea URL, and uses the English or Simplified Chinese Move Tab to New Window menu item only on a matching active test tab. Stop if setup fails or is paused. The window count requires a one-to-one match between paths and window IDs. Close only the generated pages after measurement. Production builds contain no web page inspection.

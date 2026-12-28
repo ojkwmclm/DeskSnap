@@ -33,9 +33,34 @@ final class WorkbookScope: DesktopWindows {
         guard AXUIElementCopyAttributeValue(window,name as CFString,&result) == .success else {return nil}
         return result
     }
+    // Safari may omit AXDocument. Accept only an exact local fixture URL
+    // from the visible web area. Never read page text or descend into it.
+    func safariPath(_ window:AXUIElement)->String? {
+        guard ext == "html", app.bundleIdentifier == "com.apple.Safari",
+              value(window,"AXTitle") as? String == "DeskSnap QA" else {return nil}
+        var left = 300
+        func visit(_ node:AXUIElement,_ depth:Int)->String? {
+            guard depth < 12, left > 0 else { return nil }
+            left -= 1
+            let role = value(node,"AXRole") as? String
+            if role == "AXWebArea" {
+                guard let url = value(node,"AXURL") as? URL, url.isFileURL,
+                      url.deletingLastPathComponent().standardizedFileURL.path == root.standardizedFileURL.path
+                      else { return nil }
+                return url.standardizedFileURL.path
+            }
+            if role == "AXToolbar" || role == "AXTextField" { return nil }
+            for child in value(node,"AXChildren") as? [AXUIElement] ?? [] {
+                if let result = visit(child,depth+1) {return result}
+            }
+            return nil
+        }
+        return visit(window,0)
+    }
     func identify(_ count:Int)->Bool {
         var found = [WindowKey:AXUIElement]()
         let target = Set((0...count).map { file($0).path })
+        var matched = Set<String>()
         let ax = AXUIElementCreateApplication(app.processIdentifier)
         guard let windows = value(ax,"AXWindows") as? [AXUIElement] else { return false }
         for window in windows {
@@ -46,17 +71,21 @@ final class WorkbookScope: DesktopWindows {
                 guard !initial.contains(id), let title = value(window,"AXTitle") as? String,
                       title.hasPrefix(nonce+"-"), !title.contains("/") else {continue}
                 path = root.appendingPathComponent(title).path
+            } else if ext == "html" && app.bundleIdentifier == "com.apple.Safari" {
+                guard let candidate = safariPath(window) else {continue}
+                path = candidate
             } else {
                 guard let doc = value(window,"AXDocument") as? String,
                       let candidate = doc.hasPrefix("/") ? doc : URL(string:doc)?.path else {continue}
                 path = candidate
             }
             guard target.contains((path as NSString).standardizingPath) else {continue}
+            guard matched.insert((path as NSString).standardizingPath).inserted else {return false}
             let key = WindowKey(pid:app.processIdentifier,id:id)
             found[key] = window
             if (path as NSString).standardizingPath == file(0).path { guardKey = key }
         }
-        guard found.count == count+1, let guardKey, found[guardKey] != nil else { return false }
+        guard matched == target, found.count == count+1, let guardKey, found[guardKey] != nil else { return false }
         known = found
         keys = Set(found.keys).subtracting([guardKey])
         return true
@@ -100,6 +129,12 @@ final class WorkbookScope: DesktopWindows {
         let clock = {ProcessInfo.processInfo.systemUptime}
         func fail(_ message:String)->Never {
             print("FAIL",message,"discovered",scope.discovered,"saved",controller.saved.count,"pending",controller.uncertain.count,"failed",controller.failures,"hidden",excel.isHidden,"trusted",AXIsProcessTrusted())
+            if controller.phase == .hidden {
+                let states = scope.inspect(Array(scope.keys))
+                print("states",states.values.filter{$0 == .visible}.count,"visible",
+                      states.values.filter{$0 == .unknown}.count,"unknown",
+                      states.values.filter{$0 == .gone}.count,"gone")
+            }
             fflush(stdout)
             if controller.phase == .hidden { _ = controller.toggle(front:nil,unchanged:{false}) }
             exit(1)
