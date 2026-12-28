@@ -21,6 +21,11 @@ final class AXWindows: DesktopWindows {
     private var diagnostic = ProcessInfo.processInfo.environment["DESKSNAP_DIAGNOSTICS"] == "1"
     private let logger = Logger(subsystem:"local.desksnap.agent",category:"AX")
     private func trace(_ name:String, _ code:Int32, _ attempt:Int, _ element:AXUIElement) {
+        #if FIXTURE
+        if code < 0 && code != AXError.attributeUnsupported.rawValue && code != AXError.noValue.rawValue {
+            print("AX",name,code,attempt)
+        }
+        #endif
         guard diagnostic else { return }
         let token = ObjectIdentifier(element).hashValue
         logger.debug("window=\(token,privacy:.public) op=\(name,privacy:.public) result=\(code) attempt=\(attempt)")
@@ -231,13 +236,27 @@ final class AXWindows: DesktopWindows {
     private func apply(_ window:AXUIElement,key:WindowKey,minimized:Bool)->Outcome {
         let attr = kAXMinimizedAttribute as CFString
         let deadline = ProcessInfo.processInfo.systemUptime+2.8
-        guard matches(window,key) else { return .failed }
-        guard let old = state(window,known:!minimized) else { return .failed }
-        guard old != minimized else { return .excluded }
-        var settable:DarwinBoolean = false
-        let check = AXUIElementIsAttributeSettable(window,attr,&settable)
-        guard check == .success, settable.boolValue else {
-            trace("settable",check.rawValue,0,window)
+        // All retries end before the first write. An unresponsive sibling
+        // can temporarily block identity and settable checks as well as reads.
+        for attempt in 0...2 {
+            if attempt > 0 { Thread.sleep(forTimeInterval:0.08*Double(attempt)) }
+            guard allowed(), ProcessInfo.processInfo.systemUptime < deadline else { return .failed }
+            guard matches(window,key) else {
+                trace("identity",-1,attempt,window)
+                if attempt < 2 { continue }
+                return .failed
+            }
+            guard let old = state(window,known:!minimized) else {
+                trace("qualification",-1,attempt,window)
+                if attempt < 2 { continue }
+                return .failed
+            }
+            guard old != minimized else { return .excluded }
+            var settable:DarwinBoolean = false
+            let check = AXUIElementIsAttributeSettable(window,attr,&settable)
+            if check == .success && settable.boolValue { break }
+            trace("settable",check.rawValue,attempt,window)
+            if check == .cannotComplete && attempt < 2 { continue }
             return check == .success || check == .attributeUnsupported ? .excluded : .failed
         }
         if minimized { watchers[key.pid]?.track(window) }
