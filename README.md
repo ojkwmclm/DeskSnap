@@ -40,9 +40,13 @@ bash build.sh
 
 The script builds **DeskSnap.app** for the current CPU architecture, signs it locally, verifies the signature, and runs simulated hotkey and window tests. No third-party packages are required. To regenerate the icon before building, run `bash Tools/borderless.sh`.
 
-## 1.0.4 local candidate
+## DeskSnap 1.0.4
 
-The candidate is under validation. The public release link above does not install this candidate. Builds go into a fresh directory under `.build/candidates` after the simulated checks pass. The build script verifies the signed archive again after extraction. It never replaces an installed app. This local build is ad hoc signed and has no Apple notarization.
+This version improves reliability when minimizing and restoring multiple windows from the same app, including Excel. After updating, macOS may ask you to allow DeskSnap in Accessibility again.
+
+For faster animations, try **System Settings → Desktop & Dock → Minimize windows using → Scale effect**. This setting applies to all apps. DeskSnap leaves it unchanged.
+
+Builds go into a fresh directory under `.build/candidates` after the simulated checks pass. The build script verifies the signed archive again after extraction. It never replaces an installed app. This local build is ad hoc signed and has no Apple notarization.
 
 The desktop is the Window Server's set of on-screen, normal-layer windows across the currently visible displays. Covered windows can participate. Browser tabs are not separate windows. DeskSnap skips hidden apps, floating panels, dialogs, full-screen windows and windows without a writable minimize attribute. It does not hide entire applications. A change of Space or connected displays, sleep or a session change invalidates the current batch. A request already sent to another app cannot be recalled.
 
