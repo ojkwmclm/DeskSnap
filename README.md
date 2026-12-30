@@ -10,7 +10,7 @@ Press **⌘D** to minimize the visible windows on your current Mac desktop. Pres
 
 The current source tree is licensed under the [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`). See [NOTICE](NOTICE) for the modification history and [third-party notices](THIRD-PARTY-NOTICES.txt) for the original DockMinimize MIT terms.
 
-The published [v1.0.4 release](https://github.com/ojkwmclm/DeskSnap/tree/v1.0.4) and earlier releases retain their original license terms. For future GPL releases, provide the matching source archive alongside each binary download.
+The published [v1.0.4 release](https://github.com/ojkwmclm/DeskSnap/tree/v1.0.4) and earlier releases retain their original license terms. The [v1.0.5 release](https://github.com/ojkwmclm/DeskSnap/releases/tag/v1.0.5) includes the matching source archive and SHA-256 checksums.
 
 ## Get started
 
@@ -46,9 +46,9 @@ bash build.sh
 
 The script builds **DeskSnap.app** for the current CPU architecture, signs it locally, verifies the signature, and runs simulated hotkey and window tests. No third-party packages are required. To regenerate the icon before building, run `bash Tools/borderless.sh`.
 
-## DeskSnap 1.0.4
+## DeskSnap 1.0.5
 
-This version improves reliability when minimizing and restoring multiple windows from the same app, including Excel. After updating, macOS may ask you to allow DeskSnap in Accessibility again.
+Version 1.0.5 updates licensing and packaging. Window handling is unchanged from 1.0.4. After updating, macOS may ask you to allow DeskSnap in Accessibility again.
 
 For faster animations, try **System Settings → Desktop & Dock → Minimize windows using → Scale effect**. This setting applies to all apps. DeskSnap leaves it unchanged.
 
