@@ -23,7 +23,7 @@ if [[ ${LOCAL_WINDOWS:-0} == 1 ]]; then
     "$stage/LocalWindows"
 fi
 cp Info.plist "$app/"
-cp LICENSE Assets/DeskSnap-Borderless.icns "$app/Resources/"
+cp LICENSE NOTICE THIRD-PARTY-NOTICES.txt Assets/DeskSnap-Borderless.icns "$app/Resources/"
 test -s "$app/Resources/DeskSnap-Borderless.icns"
 codesign --force --sign - --timestamp=none --options runtime "$stage/DeskSnap.app"
 codesign --verify --strict "$stage/DeskSnap.app"
@@ -32,6 +32,9 @@ unzip -tq "$stage/$name.zip"
 ditto -x -k "$stage/$name.zip" "$stage/check"
 codesign --verify --strict "$stage/check/DeskSnap.app"
 cmp Info.plist "$stage/check/DeskSnap.app/Contents/Info.plist"
+for notice in LICENSE NOTICE THIRD-PARTY-NOTICES.txt; do
+    cmp "$notice" "$stage/check/DeskSnap.app/Contents/Resources/$notice"
+done
 mkdir -p "$root/candidates"
 target=$(mktemp -d "$root/candidates/$name.XXXXXXXX")
 mv "$stage/DeskSnap.app" "$stage/$name.zip" "$target/"

@@ -1,0 +1,15 @@
+DeskSnap
+SPDX-License-Identifier: GPL-3.0-only
+
+DeskSnap as a whole is distributed under version 3 of the GNU General
+Public License. See LICENSE for the full terms, including the disclaimer
+of warranty.
+
+The DeskSnap project modified DockMinimize in 2026 to support Command-D
+window groups, delayed window state checks and focus restoration.
+The licensing change takes effect on 2026-12-29 after v1.0.4.
+
+The original DockMinimize material retains its MIT license. Its copyright
+and permission notice are reproduced in THIRD-PARTY-NOTICES.txt.
+
+Source and build instructions: https://github.com/ojkwmclm/DeskSnap

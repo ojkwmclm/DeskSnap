@@ -6,6 +6,12 @@ Press **⌘D** to minimize the visible windows on your current Mac desktop. Pres
 
 [Download DeskSnap for Apple silicon](https://github.com/ojkwmclm/DeskSnap/releases/latest)
 
+## License
+
+The current source tree is licensed under the [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`). See [NOTICE](NOTICE) for the modification history and [third-party notices](THIRD-PARTY-NOTICES.txt) for the original DockMinimize MIT terms.
+
+The published [v1.0.4 release](https://github.com/ojkwmclm/DeskSnap/tree/v1.0.4) and earlier releases retain their original license terms. For future GPL releases, provide the matching source archive alongside each binary download.
+
 ## Get started
 
 1. On macOS 14 or later, unzip the release and move **DeskSnap.app** to Applications.
